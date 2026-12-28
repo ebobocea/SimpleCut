@@ -530,6 +530,26 @@ class Compositor: NSObject, AVVideoCompositing, @unchecked Sendable {
 
 // MARK: - Graphics check
 
+/// Which of the two programs inside the app is running.
+enum Chip {
+    #if arch(arm64)
+    static let isNative = true
+    #else
+    static let isNative = false
+    #endif
+
+    /// True when macOS is translating the Intel program on Apple silicon.
+    static var isTranslated: Bool {
+        var value: Int32 = 0, size = MemoryLayout<Int32>.size
+        return sysctlbyname("sysctl.proc_translated", &value, &size, nil, 0) == 0 && value == 1
+    }
+
+    static var description: String {
+        if isNative { return "Apple silicon version" }
+        return isTranslated ? "Intel version, through Rosetta" : "Intel version"
+    }
+}
+
 enum GraphicsCheck {
     /// Runs in a separate process (`SimpleCut --graphics-check`), so a driver crash cannot take the app down.
     enum Result: Int32 { case good = 0, failed = 1, readsOnProcessor = 2 }

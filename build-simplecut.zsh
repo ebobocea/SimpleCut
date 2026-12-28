@@ -9,12 +9,14 @@ TOOLS=/Library/Developer/CommandLineTools
 [[ -x $TOOLS/usr/bin/swiftc ]] || fail "Apple's Command Line Tools are missing. Run:  xcode-select --install"
 export DEVELOPER_DIR=$TOOLS
 
-# Use the newest installed SDK that supports Intel Macs.
+# Use the newest installed SDK that supports both Intel and Apple silicon. Apple lists the latter as arm64 or arm64e.
 SDK=""
 for candidate in $TOOLS/SDKs/MacOSX<->.<->.sdk(NnOn/) $TOOLS/SDKs/MacOSX.sdk(N); do
-  if [[ -e $candidate/usr/lib/swift/Swift.swiftmodule/x86_64-apple-macos.swiftinterface ]]; then SDK=$candidate; break; fi
+  found=$candidate/usr/lib/swift/Swift.swiftmodule
+  if [[ -e $found/x86_64-apple-macos.swiftinterface ]] \
+    && [[ -e $found/arm64-apple-macos.swiftinterface || -e $found/arm64e-apple-macos.swiftinterface ]]; then SDK=$candidate; break; fi
 done
-[[ -n $SDK ]] || fail "No installed macOS SDK supports Intel Macs. Update the Command Line Tools in Software Update."
+[[ -n $SDK ]] || fail "No installed macOS SDK supports both Intel and Apple silicon Macs. Update the Command Line Tools in Software Update."
 
 APP="$HOME/Desktop/SimpleCut.app"
 DMG="$HOME/Desktop/SimpleCut.dmg"
@@ -508,7 +510,7 @@ final class AppModel: ObservableObject {
 
     func checkGraphics(force: Bool) {
         let defaults = UserDefaults.standard
-        let version = ProcessInfo.processInfo.operatingSystemVersionString + " / check 3"
+        let version = ProcessInfo.processInfo.operatingSystemVersionString + " / check 3" + (Chip.isNative ? " / arm64" : "")
         if !force, defaults.string(forKey: "graphicsCheckVersion") == version {
             let result = GraphicsCheck.Result(rawValue: Int32(defaults.integer(forKey: "graphicsCheckResult"))) ?? .failed
             useGraphics(result != .failed, readingOnProcessor: result == .readsOnProcessor)
@@ -3010,7 +3012,10 @@ enum Program {
     // Not async: SwiftUI must start directly on the main thread or the main queue would stay blocked.
     @MainActor static func main() {
         let arguments = CommandLine.arguments
-        if arguments.contains("--graphics-check") { exit(GraphicsCheck.runHere().rawValue) }
+        if arguments.contains("--graphics-check") {
+            print(Chip.description)
+            exit(GraphicsCheck.runHere().rawValue)
+        }
         if arguments.contains("--colour-check") {
             Task.detached { exit(await ColourCheck.run() ? 0 : 1) }
             dispatchMain()
@@ -4556,6 +4561,26 @@ class Compositor: NSObject, AVVideoCompositing, @unchecked Sendable {
 
 // MARK: - Graphics check
 
+/// Which of the two programs inside the app is running.
+enum Chip {
+    #if arch(arm64)
+    static let isNative = true
+    #else
+    static let isNative = false
+    #endif
+
+    /// True when macOS is translating the Intel program on Apple silicon.
+    static var isTranslated: Bool {
+        var value: Int32 = 0, size = MemoryLayout<Int32>.size
+        return sysctlbyname("sysctl.proc_translated", &value, &size, nil, 0) == 0 && value == 1
+    }
+
+    static var description: String {
+        if isNative { return "Apple silicon version" }
+        return isTranslated ? "Intel version, through Rosetta" : "Intel version"
+    }
+}
+
 enum GraphicsCheck {
     /// Runs in a separate process (`SimpleCut --graphics-check`), so a driver crash cannot take the app down.
     enum Result: Int32 { case good = 0, failed = 1, readsOnProcessor = 2 }
@@ -4814,6 +4839,7 @@ enum SelfTest {
     static func run(_ parts: Set<String>) async -> Bool {
         func wants(_ part: String) -> Bool { parts.isEmpty || parts.contains(part) }
         setvbuf(stdout, nil, _IOLBF, 0)
+        print("  INFO  Running the \(Chip.description).")
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SimpleCutTest-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
         do {
@@ -9742,7 +9768,7 @@ cat > "$NEW/Contents/Info.plist" <<'SIMPLECUT_END'
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0.1</string>
-  <key>CFBundleVersion</key><string>16</string>
+  <key>CFBundleVersion</key><string>17</string>
   <key>CFBundleDevelopmentRegion</key><string>en-GB</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
@@ -9767,13 +9793,26 @@ cat > "$NEW/Contents/Info.plist" <<'SIMPLECUT_END'
 </dict></plist>
 SIMPLECUT_END
 
-print "Compiling with ${SDK:t} (this can take a few minutes on an older Mac)…"
-if ! "$TOOLS/usr/bin/swiftc" -sdk "$SDK" -target x86_64-apple-macos13.0 -swift-version 5 -parse-as-library \
+# One program for each kind of Mac, compiled side by side and then joined.
+compile() {
+  "$TOOLS/usr/bin/swiftc" -sdk "$SDK" -target $1-apple-macos13.0 -swift-version 5 -parse-as-library \
     -O -whole-module-optimization -num-threads "$(sysctl -n hw.physicalcpu)" -module-name SimpleCut \
-    "$WORK"/src/*.swift -o "$NEW/Contents/MacOS/SimpleCut" > "$WORK/log" 2>&1; then
-  grep -A3 "error:" "$WORK/log" || cat "$WORK/log"
-  fail "The app did not compile. Please send the lines above."
-fi
+    "$WORK"/src/*.swift -o "$WORK/SimpleCut-$1" > "$WORK/log-$1" 2>&1
+}
+print "Compiling for Intel and Apple silicon with ${SDK:t} (this can take several minutes on an older Mac)…"
+compile x86_64 &
+intel_job=$!
+compile arm64 &
+apple_job=$!
+broken=()
+wait $intel_job || broken+=(x86_64)
+wait $apple_job || broken+=(arm64)
+for chip in $broken; do
+  print "\nFor $chip:"
+  grep -A3 "error:" "$WORK/log-$chip" || cat "$WORK/log-$chip"
+done
+(( $#broken == 0 )) || fail "The app did not compile. Please send the lines above."
+"$TOOLS/usr/bin/lipo" -create "$WORK/SimpleCut-x86_64" "$WORK/SimpleCut-arm64" -output "$NEW/Contents/MacOS/SimpleCut"
 
 print "Making the icon…"
 for size in 16 32 128 256 512; do
@@ -9785,7 +9824,10 @@ iconutil -c icns "$WORK/icon.iconset" -o "$NEW/Contents/Resources/AppIcon.icns"
 print "Signing…"
 xattr -cr "$NEW"
 codesign --force --sign - "$NEW" 2> /dev/null
-codesign --verify --strict "$NEW" || fail "The app could not be signed."
+codesign --verify --strict --all-architectures "$NEW" || fail "The app could not be signed."
+ARCHS=$("$TOOLS/usr/bin/lipo" -archs "$NEW/Contents/MacOS/SimpleCut")
+[[ " $ARCHS " == *" x86_64 "* && " $ARCHS " == *" arm64 "* ]] || fail "The app does not contain both versions (found: $ARCHS)."
+print "Contains: $ARCHS"
 
 print "Making the disk image…"
 ln -s /Applications "$WORK/disk/Applications"

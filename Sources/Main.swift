@@ -6,7 +6,10 @@ enum Program {
     // Not async: SwiftUI must start directly on the main thread or the main queue would stay blocked.
     @MainActor static func main() {
         let arguments = CommandLine.arguments
-        if arguments.contains("--graphics-check") { exit(GraphicsCheck.runHere().rawValue) }
+        if arguments.contains("--graphics-check") {
+            print(Chip.description)
+            exit(GraphicsCheck.runHere().rawValue)
+        }
         if arguments.contains("--colour-check") {
             Task.detached { exit(await ColourCheck.run() ? 0 : 1) }
             dispatchMain()

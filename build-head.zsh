@@ -9,12 +9,14 @@ TOOLS=/Library/Developer/CommandLineTools
 [[ -x $TOOLS/usr/bin/swiftc ]] || fail "Apple's Command Line Tools are missing. Run:  xcode-select --install"
 export DEVELOPER_DIR=$TOOLS
 
-# Use the newest installed SDK that supports Intel Macs.
+# Use the newest installed SDK that supports both Intel and Apple silicon. Apple lists the latter as arm64 or arm64e.
 SDK=""
 for candidate in $TOOLS/SDKs/MacOSX<->.<->.sdk(NnOn/) $TOOLS/SDKs/MacOSX.sdk(N); do
-  if [[ -e $candidate/usr/lib/swift/Swift.swiftmodule/x86_64-apple-macos.swiftinterface ]]; then SDK=$candidate; break; fi
+  found=$candidate/usr/lib/swift/Swift.swiftmodule
+  if [[ -e $found/x86_64-apple-macos.swiftinterface ]] \
+    && [[ -e $found/arm64-apple-macos.swiftinterface || -e $found/arm64e-apple-macos.swiftinterface ]]; then SDK=$candidate; break; fi
 done
-[[ -n $SDK ]] || fail "No installed macOS SDK supports Intel Macs. Update the Command Line Tools in Software Update."
+[[ -n $SDK ]] || fail "No installed macOS SDK supports both Intel and Apple silicon Macs. Update the Command Line Tools in Software Update."
 
 APP="$HOME/Desktop/SimpleCut.app"
 DMG="$HOME/Desktop/SimpleCut.dmg"

@@ -17,6 +17,7 @@ enum SelfTest {
     static func run(_ parts: Set<String>) async -> Bool {
         func wants(_ part: String) -> Bool { parts.isEmpty || parts.contains(part) }
         setvbuf(stdout, nil, _IOLBF, 0)
+        print("  INFO  Running the \(Chip.description).")
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SimpleCutTest-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
         do {

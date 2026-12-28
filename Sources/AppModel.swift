@@ -148,7 +148,7 @@ final class AppModel: ObservableObject {
 
     func checkGraphics(force: Bool) {
         let defaults = UserDefaults.standard
-        let version = ProcessInfo.processInfo.operatingSystemVersionString + " / check 3"
+        let version = ProcessInfo.processInfo.operatingSystemVersionString + " / check 3" + (Chip.isNative ? " / arm64" : "")
         if !force, defaults.string(forKey: "graphicsCheckVersion") == version {
             let result = GraphicsCheck.Result(rawValue: Int32(defaults.integer(forKey: "graphicsCheckResult"))) ?? .failed
             useGraphics(result != .failed, readingOnProcessor: result == .readsOnProcessor)
