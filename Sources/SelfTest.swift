@@ -772,6 +772,9 @@ enum SelfTest {
                 if shape == .landscape { print(String(format: "  INFO  %@ %@: 2 seconds took %.1f seconds.", codec.label, quality.label, time)) }
             }
         }
+        project.shape = .landscape
+        if FastExport.suits(.hevc) { try await checkFastExport(project, folder) }
+        else { print("  INFO  Fast HEVC is only for Apple silicon, so the usual exporter is used here.") }
         // Dark greys once came out nearly black on an older Mac, so HEVC is checked for that too.
         guard support.hd != .none else { return }
         let wanted = ColourCheck.greys.map(Int.init)
@@ -782,6 +785,48 @@ enum SelfTest {
             check(zip(made.greys, wanted).allSatisfy { abs($0 - $1) <= 8 } && made.label == AVVideoTransferFunction_ITU_R_709_2,
                   "HEVC keeps greys right, video \(labelled ? "with" : "without") a colour label", "\(made)")
         }
+    }
+
+    /// The fast route must match the usual one, stop when told to, and step aside when it fails.
+    private static func checkFastExport(_ project: Project, _ folder: URL) async throws {
+        func shades(_ url: URL) async throws -> [Int] {
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            var found: [Int] = []
+            for frame in [0, 1, 24, 25, 48, 49] { found.append(try await Frame(generator, frame).at(0.5, 0.5)[0]) }
+            return found
+        }
+        let quick = folder.appendingPathComponent("quick.mp4"), usual = folder.appendingPathComponent("usual.mp4")
+        final class Steps: @unchecked Sendable { let lock = NSLock(); var all: [Double] = [] }
+        let steps = Steps()
+        try await Exporter().export(project, quality: .hd, codec: .hevc, to: quick) { value in steps.lock.withLock { steps.all.append(value) } }
+        check(steps.all.count > 10 && steps.all == steps.all.sorted() && (steps.all.last ?? 0) > 0.9 && (steps.all.last ?? 2) <= 1,
+              "Fast HEVC reports its progress", "\(steps.all.count) steps, last \(steps.all.last ?? -1)")
+        try await Exporter().export(project, quality: .hd, codec: .hevc, allowsFast: false, to: usual) { _ in }
+        let one = try await shades(quick), other = try await shades(usual)
+        check(zip(one, other).allSatisfy { abs($0 - $1) <= 3 }, "Fast HEVC has the same picture on the same frames", "\(one) \(other)")
+
+        // Cancelled at once and part of the way through; an existing file must survive.
+        let kept = folder.appendingPathComponent("kept.mp4")
+        try Data("old".utf8).write(to: kept)
+        for wait in [0, 60_000_000] as [UInt64] {
+            let job = Exporter()
+            let running = Task { try await job.export(project, quality: .uhd, codec: .hevc, to: kept) { _ in } }
+            try await Task.sleep(nanoseconds: wait)
+            job.cancel()
+            var stopped = false
+            do { try await running.value } catch is CancellationError { stopped = true }
+            check(stopped && (try? Data(contentsOf: kept)) == Data("old".utf8), "Cancelling fast HEVC leaves the old file alone (after \(wait / 1_000_000) ms)")
+        }
+        FastExport.breaks = true
+        defer { FastExport.breaks = false }
+        let saved = folder.appendingPathComponent("saved.mp4")
+        try await Exporter().export(project, quality: .hd, codec: .hevc, to: saved) { _ in }
+        let rescued = try await shades(saved)
+        check(zip(rescued, other).allSatisfy { abs($0 - $1) <= 3 }, "The usual exporter takes over if fast HEVC fails", "\(rescued)")
+        let left = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix(".SimpleCut") }
+        check(left.isEmpty, "No unfinished files are left behind", "\(left)")
     }
 
     private static func checkEffects(_ folder: URL, _ label: String) async throws {

@@ -76,14 +76,14 @@ enum HEVCCheck {
     }
 
     /// Whether macOS lists a hardware encoder for HEVC.
-    private static var hasHardware: Bool {
+    static let hasHardware: Bool = {
         var list: CFArray?
         guard VTCopyVideoEncoderList(nil, &list) == noErr, let encoders = list as? [[CFString: Any]] else { return false }
         return encoders.contains {
             ($0[kVTVideoEncoderList_CodecType] as? UInt32) == kCMVideoCodecType_HEVC
                 && ($0[kVTVideoEncoderList_IsHardwareAccelerated] as? Bool) == true
         }
-    }
+    }()
 
     static func runSeparately() async -> HEVCSupport {
         func result(_ quality: ExportQuality) async -> HEVCSupport.Result {

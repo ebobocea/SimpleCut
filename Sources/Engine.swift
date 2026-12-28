@@ -379,10 +379,13 @@ enum ExportKind: String, CaseIterable, Identifiable {
 final class Exporter: @unchecked Sendable {
     private let lock = NSLock()
     private var session: AVAssetExportSession?
+    private var fast: FastExport?
     private var cancelled = false
 
     func cancel() {
-        lock.withLock { cancelled = true; return session }?.cancelExport()
+        let running = lock.withLock { cancelled = true; return (session, fast) }
+        running.0?.cancelExport()
+        running.1?.cancel()
     }
 
     /// Saves one frame as a PNG picture.
@@ -397,7 +400,8 @@ final class Exporter: @unchecked Sendable {
     }
 
     /// Writes to a temporary file first, so a failed export never damages an existing video.
-    func export(_ project: Project, quality: ExportQuality, codec: ExportCodec = .h264, soundOnly: Bool = false, part: CMTimeRange? = nil, to url: URL,
+    func export(_ project: Project, quality: ExportQuality, codec: ExportCodec = .h264, soundOnly: Bool = false, part: CMTimeRange? = nil,
+                allowsFast: Bool = true, to url: URL,
                 progress: @escaping @Sendable (Double) -> Void) async throws {
         let missing = project.media.filter(\.isMissing).map(\.name)
         guard missing.isEmpty else {
@@ -408,11 +412,28 @@ final class Exporter: @unchecked Sendable {
             guard !built.composition.tracks(withMediaType: .audio).isEmpty else { throw SimpleCutError("There is no sound on the timeline.") }
             built.composition.tracks(withMediaType: .video).forEach(built.composition.removeTrack)
         }
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".SimpleCut-\(UUID().uuidString).\(soundOnly ? "m4a" : "mp4")")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
+                                                             reason: "Exporting a video")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+
+        if !soundOnly, allowsFast, FastExport.suits(codec) {
+            do {
+                let job = try FastExport(built, fps: project.fps, quality: quality, part: part, to: temporary)
+                guard lock.withLock({ if !cancelled { fast = job }; return !cancelled }) else { throw CancellationError() }
+                try await job.run(progress: progress)
+                return try Exporter.move(temporary, to: url)
+            } catch {
+                if error is CancellationError || lock.withLock({ cancelled }) { throw CancellationError() }
+                // Carry on with the ready-made exporter below.
+                try? FileManager.default.removeItem(at: temporary)
+                lock.withLock { fast = nil }
+            }
+        }
         guard let session = AVAssetExportSession(asset: built.composition, presetName: soundOnly ? AVAssetExportPresetAppleM4A : codec.preset(quality)) else {
             throw SimpleCutError("This Mac cannot export in \(soundOnly ? "this sound format" : "\(quality.label) \(codec.label)").")
         }
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".SimpleCut-\(UUID().uuidString).\(soundOnly ? "m4a" : "mp4")")
-        defer { try? FileManager.default.removeItem(at: temporary) }
         if !soundOnly { session.videoComposition = built.videoComposition }
         session.audioTimePitchAlgorithm = .spectral      // natural voices at other speeds
         session.audioMix = built.audioMix
@@ -422,9 +443,6 @@ final class Exporter: @unchecked Sendable {
         if let part { session.timeRange = part }
         guard lock.withLock({ if !cancelled { self.session = session }; return !cancelled }) else { throw CancellationError() }
 
-        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled],
-                                                             reason: "Exporting a video")
-        defer { ProcessInfo.processInfo.endActivity(activity) }
         let watcher = Task {
             while !Task.isCancelled {
                 progress(Double(session.progress))
@@ -439,6 +457,10 @@ final class Exporter: @unchecked Sendable {
         guard session.status == .completed else {
             throw session.error ?? SimpleCutError("The export did not finish.")
         }
+        try Exporter.move(temporary, to: url)
+    }
+
+    private static func move(_ temporary: URL, to url: URL) throws {
         if FileManager.default.fileExists(atPath: url.path) {
             _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
         } else {

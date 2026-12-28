@@ -215,9 +215,11 @@ struct ExportEstimate: Equatable {
 
 extension Exporter {
     static func estimate(_ project: Project, quality: ExportQuality, codec: ExportCodec = .h264, soundOnly: Bool) async throws -> ExportEstimate {
-        let length = Double(project.total) / Double(project.fps), piece = min(2, length)
+        // Without hardware for it HEVC is so slow that a full sample could take minutes, so a glimpse has to do.
+        let isSlow = !soundOnly && codec == .hevc && !HEVCCheck.hasHardware
+        let length = Double(project.total) / Double(project.fps), piece = min(isSlow ? 0.4 : 2, length)
         // Two different moments, because a still title and a busy scene need very different amounts.
-        let starts = length <= 4 ? [0] : [length * 0.25 - piece / 2, length * 0.7 - piece / 2].map { max(0, $0) }
+        let starts = length <= 4 ? [0] : isSlow && quality == .uhd ? [length * 0.5] : [length * 0.25 - piece / 2, length * 0.7 - piece / 2].map { max(0, $0) }
         var bytes = 0.0, time = 0.0
         for start in starts {
             try Task.checkCancellation()
@@ -233,7 +235,8 @@ extension Exporter {
             bytes += Double((try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0)
         }
         let share = length / (piece * Double(starts.count))
-        return ExportEstimate(bytes: Int64(bytes * share), seconds: time * share, most: soundOnly ? 0 : await most(project, quality, codec))
+        let most = soundOnly ? 0 : await most(project, quality, codec), found = Int64(bytes * share)
+        return ExportEstimate(bytes: most > 0 ? min(found, most) : found, seconds: time * share, most: most)
     }
 
     private static func most(_ project: Project, _ quality: ExportQuality, _ codec: ExportCodec) async -> Int64 {
