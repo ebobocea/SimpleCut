@@ -68,7 +68,12 @@ enum Corner: String, Codable, CaseIterable, Identifiable {
 
 /// How one main-track clip changes into the next. Stored on the second clip; the two clips overlap while it runs.
 struct Transition: Codable, Equatable {
-    enum Kind: String, Codable, CaseIterable { case dissolve, fromLeft, fromRight, fromTop, fromBottom }
+    enum Kind: String, Codable, CaseIterable {
+        case dissolve, fromLeft, fromRight, fromTop, fromBottom
+        case bounceTop, bounceLeft, bounceRight, circle, wipeLeft, wipeRight, zoom      // since format 8
+
+        var isRecent: Bool { ![.dissolve, .fromLeft, .fromRight, .fromTop, .fromBottom].contains(self) }
+    }
     var kind: Kind
     var frames: Int
     var after: UUID               // the first clip; if the order changes, the transition no longer applies
@@ -221,7 +226,7 @@ enum TrimEdge { case left, right }
 // MARK: - Project
 
 struct Project: Codable, Equatable {
-    static let currentFormat = 7      // 5 speed and colour; 6 places and volume points; 7 markers, blurred bars, moving titles
+    static let currentFormat = 8      // 5 speed and colour; 6 places and volume points; 7 markers, blurred bars, moving titles; 8 more transitions
     static let audioTrackCount = 3
     static let frameRates = [24, 25, 30, 50, 60]
 
@@ -255,6 +260,9 @@ struct Project: Codable, Equatable {
         media = try c.decode([MediaItem].self, forKey: .media)
         markers = (try c.decodeIfPresent([Int].self, forKey: .markers) ?? []).filter { $0 >= 0 }.sorted()
     }
+
+    /// The oldest format that can hold this project, so that earlier versions of SimpleCut can open it whenever possible.
+    var neededFormat: Int { main.contains { $0.transition?.kind.isRecent == true } ? 8 : 7 }
 
     var isEmpty: Bool { main.isEmpty && extra.isEmpty && titles.isEmpty && audio.allSatisfy(\.isEmpty) }
     var trackIDs: [TrackID] { [.titles, .extra, .main] + audio.indices.map { .audio($0) } }

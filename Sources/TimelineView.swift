@@ -1201,7 +1201,7 @@ final class TimelineNSView: NSView {
         menu.addItem(.separator())
 
         if several {
-            effects("Transitions", Effect.blends + Effect.slides)
+            effects("Transitions", Effect.transitions)
         } else if project.track(of: id) == .main {
             for (title, atStart) in [("Transition to Next Clip", false), ("Transition from Previous Clip", true)] {
                 let possible = project.canApply(.dissolve, to: id, atStart: atStart)
@@ -1209,7 +1209,7 @@ final class TimelineNSView: NSView {
                 guard possible else { continue }
                 let incoming = atStart ? id : project.clipAfter(id)
                 let current = project.clip(incoming)?.transition?.kind
-                for effect in Effect.blends + Effect.slides {
+                for effect in Effect.transitions {
                     add(effect.label, to: inner, ticked: current != nil && effect.transition == current) {
                         model.apply(effect, to: id, atStart: atStart)
                     }

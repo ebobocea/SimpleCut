@@ -77,6 +77,7 @@ extension Project {
     /// Notes where files lie beside the project, so they are found when the whole folder is moved.
     func notingPlaces(besides folder: URL) -> Project {
         var result = self
+        result.format = neededFormat
         let start = folder.standardizedFileURL.path + "/"
         for i in result.media.indices {
             let path = URL(fileURLWithPath: result.media[i].path).standardizedFileURL.path

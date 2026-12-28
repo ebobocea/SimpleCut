@@ -1459,6 +1459,7 @@ extension Project {
     /// Notes where files lie beside the project, so they are found when the whole folder is moved.
     func notingPlaces(besides folder: URL) -> Project {
         var result = self
+        result.format = neededFormat
         let start = folder.standardizedFileURL.path + "/"
         for i in result.media.indices {
             let path = URL(fileURLWithPath: result.media[i].path).standardizedFileURL.path
@@ -1827,6 +1828,7 @@ import Foundation
 /// Everything the side panel offers. Only finished effects are listed here.
 enum Effect: String, CaseIterable, Identifiable {
     case dissolve, fadeThroughBlack, fromLeft, fromRight, fromTop, fromBottom
+    case bounceTop, bounceLeft, bounceRight, circle, wipeLeft, wipeRight, zoomThrough
     case titleCentre, titleBottom, titleTop
     case fadeFromBlack, fadeToBlack, slideIn, slideOut
     case zoomIn, zoomOut, moveLeft, moveRight, moveUp, moveDown
@@ -1835,12 +1837,15 @@ enum Effect: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     static let blends: [Effect] = [.dissolve, .fadeThroughBlack]
     static let slides: [Effect] = [.fromLeft, .fromRight, .fromTop, .fromBottom]
+    static let bounces: [Effect] = [.bounceTop, .bounceLeft, .bounceRight]
+    static let reveals: [Effect] = [.circle, .zoomThrough, .wipeLeft, .wipeRight]
+    static let transitions = blends + slides + bounces + reveals
     static let titles: [Effect] = [.titleCentre, .titleBottom, .titleTop]
     static let inOut: [Effect] = [.fadeFromBlack, .fadeToBlack, .slideIn, .slideOut]
     static let movements: [Effect] = [.zoomIn, .zoomOut, .moveLeft, .moveRight, .moveUp, .moveDown]
     static let sound: [Effect] = [.soundFadeIn, .soundFadeOut]
 
-    var isTransition: Bool { Effect.blends.contains(self) || Effect.slides.contains(self) }
+    var isTransition: Bool { Effect.transitions.contains(self) }
 
     var label: String {
         switch self {
@@ -1850,6 +1855,13 @@ enum Effect: String, CaseIterable, Identifiable {
         case .fromRight: return "From right"
         case .fromTop: return "From top"
         case .fromBottom: return "From bottom"
+        case .bounceTop: return "Bounce from top"
+        case .bounceLeft: return "Bounce from left"
+        case .bounceRight: return "Bounce from right"
+        case .circle: return "Circle"
+        case .wipeLeft: return "Wipe from left"
+        case .wipeRight: return "Wipe from right"
+        case .zoomThrough: return "Zoom"
         case .titleCentre: return "Centre title"
         case .titleBottom: return "Lower title"
         case .titleTop: return "Top title"
@@ -1867,12 +1879,26 @@ enum Effect: String, CaseIterable, Identifiable {
         case .soundFadeOut: return "Sound out"
         }
     }
+    /// Short enough for a tile, whose heading already says that it bounces.
+    var tileLabel: String {
+        switch self {
+        case .bounceTop: return "From top"
+        case .bounceLeft: return "From left"
+        case .bounceRight: return "From right"
+        default: return label
+        }
+    }
     var help: String {
         switch self {
         case .dissolve: return "One clip melts into the next (⌘D). Drag it near the join between two clips."
         case .fadeThroughBlack: return "The picture goes dark, then the next clip appears. Drag it near a join."
         case .fromLeft, .fromRight, .fromTop, .fromBottom:
             return "The next clip pushes the old one out. Drag it near the join between two clips."
+        case .bounceTop, .bounceLeft, .bounceRight:
+            return "The next clip drops in over the old one and bounces until it settles. Best at one second or longer."
+        case .circle: return "A circle opens from the middle and shows the next clip."
+        case .wipeLeft, .wipeRight: return "An edge moves across and uncovers the next clip. Neither clip moves."
+        case .zoomThrough: return "The picture rushes in, and the next clip appears out of it and settles."
         case .titleCentre, .titleBottom, .titleTop: return "Adds a title at the playhead. Or drag it to the Titles track."
         case .fadeFromBlack: return "Fades the selected clip in, from black on the main track."
         case .fadeToBlack: return "Fades the selected clip out, to black on the main track."
@@ -1899,6 +1925,13 @@ enum Effect: String, CaseIterable, Identifiable {
         case .fromRight: return .fromRight
         case .fromTop: return .fromTop
         case .fromBottom: return .fromBottom
+        case .bounceTop: return .bounceTop
+        case .bounceLeft: return .bounceLeft
+        case .bounceRight: return .bounceRight
+        case .circle: return .circle
+        case .wipeLeft: return .wipeLeft
+        case .wipeRight: return .wipeRight
+        case .zoomThrough: return .zoom
         default: return nil
         }
     }
@@ -1917,15 +1950,27 @@ enum Effect: String, CaseIterable, Identifiable {
 
 extension Transition.Kind {
     var label: String { Effect.allCases.first { $0.transition == self }?.label ?? rawValue }
-    /// The side the new clip comes from; nil for a dissolve.
-    var edge: Edge? {
+    /// What the new clip does while the two share the screen.
+    var arrival: Layer.Passage.Kind {
         switch self {
-        case .dissolve: return nil
-        case .fromLeft: return .left
-        case .fromRight: return .right
-        case .fromTop: return .top
-        case .fromBottom: return .bottom
+        case .dissolve: return .dissolve
+        case .fromLeft: return .slide(.left)
+        case .fromRight: return .slide(.right)
+        case .fromTop: return .slide(.top)
+        case .fromBottom: return .slide(.bottom)
+        case .bounceTop: return .bounce(.top)
+        case .bounceLeft: return .bounce(.left)
+        case .bounceRight: return .bounce(.right)
+        case .circle: return .circle
+        case .wipeLeft: return .wipe(.left)
+        case .wipeRight: return .wipe(.right)
+        case .zoom: return .zoom
         }
+    }
+    /// What the old clip does meanwhile. Under a bounce, circle or wipe it simply stays where it is.
+    var departure: Layer.Passage.Kind {
+        if case .slide(let edge) = arrival { return .slide(edge.opposite) }
+        return arrival
     }
 }
 extension Movement {
@@ -2139,6 +2184,8 @@ struct EffectsPanel: View {
     @ViewBuilder private var transitions: some View {
         section("Blend", Effect.blends)
         section("Slide: the next clip comes in", Effect.slides)
+        section("Bounce: it drops in and settles", Effect.bounces)
+        section("Reveal: it appears in place", Effect.reveals)
         length
         hint("Drag a tile near the join between two clips on the main track. Or select a clip and click a tile to use it at the end of that clip.")
         hint("The two clips overlap during a transition, so the video gets that much shorter.")
@@ -2393,7 +2440,7 @@ struct EffectTile: View {
         VStack(spacing: 4) {
             EffectPicture(effect: effect).frame(width: 74, height: 42).clipShape(RoundedRectangle(cornerRadius: 5))
                 .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.2)))
-            Text(effect.label).font(.caption).lineLimit(1).fixedSize()
+            Text(effect.tileLabel).font(.caption).lineLimit(1).fixedSize()
         }
         .frame(width: 76)
         .opacity(isEnabled ? 1 : 0.45)
@@ -2432,6 +2479,19 @@ struct EffectPicture: View {
         case .fromRight: arrival("arrow.left", .trailing)
         case .fromTop: arrival("arrow.down", .top)
         case .fromBottom: arrival("arrow.up", .bottom)
+        case .bounceTop: bounce([CGPoint(x: 14, y: 2), CGPoint(x: 28, y: 36), CGPoint(x: 41, y: 16), CGPoint(x: 52, y: 36), CGPoint(x: 60, y: 28), CGPoint(x: 66, y: 36)])
+        case .bounceLeft: bounce([CGPoint(x: 4, y: 7), CGPoint(x: 66, y: 15), CGPoint(x: 38, y: 22), CGPoint(x: 66, y: 28), CGPoint(x: 54, y: 32), CGPoint(x: 66, y: 36)])
+        case .bounceRight: bounce([CGPoint(x: 70, y: 7), CGPoint(x: 8, y: 15), CGPoint(x: 36, y: 22), CGPoint(x: 8, y: 28), CGPoint(x: 20, y: 32), CGPoint(x: 8, y: 36)])
+        case .circle: ZStack { blue; Circle().fill(orange).frame(width: 30, height: 30) }
+        case .wipeLeft: wipe(.leading)
+        case .wipeRight: wipe(.trailing)
+        case .zoomThrough:
+            ZStack {
+                blue
+                orange.frame(width: 28, height: 16)
+                Rectangle().stroke(Color.white.opacity(0.5)).frame(width: 46, height: 26)
+                Rectangle().stroke(Color.white.opacity(0.3)).frame(width: 62, height: 35)
+            }
         case .slideIn: symbol("arrow.right.to.line")
         case .slideOut: symbol("arrow.right.square")
         case .zoomIn: symbol("plus.magnifyingglass")
@@ -2452,6 +2512,22 @@ struct EffectPicture: View {
             orange.frame(width: side == .leading || side == .trailing ? 37 : 74, height: side == .top || side == .bottom ? 21 : 42)
             Image(systemName: arrow).font(.system(size: 14, weight: .bold)).foregroundColor(.white)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+    /// The path of a bounce, ending in a ball at rest.
+    private func bounce(_ points: [CGPoint]) -> some View {
+        ZStack {
+            blue
+            Path { $0.addLines(points) }.stroke(Color.white.opacity(0.8), style: StrokeStyle(lineWidth: 1.5, lineJoin: .round, dash: [3, 2]))
+            Circle().fill(orange).frame(width: 11, height: 11).position(points.last ?? .zero)
+        }
+    }
+    /// The old clip uncovered from one side, with a clear edge.
+    private func wipe(_ side: Alignment) -> some View {
+        ZStack(alignment: side) {
+            blue
+            orange.frame(width: 37)
+            Rectangle().fill(Color.white).frame(width: 2).frame(maxWidth: .infinity)
         }
     }
     private func symbol(_ name: String) -> some View {
@@ -2783,11 +2859,11 @@ enum Builder {
         // Transitions with the neighbouring clips replace the clip's own slides.
         let shared = project.shared(clip.id)
         if shared.before > 0, let kind = clip.transition?.kind {
-            layer.enter = .init(kind: kind.edge.map { .slide($0) } ?? .dissolve, frames: shared.before)
+            layer.enter = .init(kind: kind.arrival, frames: shared.before)
         }
         if shared.after > 0, let i = project.main.firstIndex(where: { $0.id == clip.id }),
            let kind = project.main[i + 1].transition?.kind {
-            layer.exit = .init(kind: kind.edge.map { .slide($0.opposite) } ?? .dissolve, frames: shared.after)
+            layer.exit = .init(kind: kind.departure, frames: shared.after)
         }
         return layer
     }
@@ -3460,7 +3536,7 @@ struct SimpleCutApp: App {
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                 Divider()
                 Button("Add Dissolve") { model.addDissolve() }.keyboardShortcut("d").disabled(model.project.main.count < 2)
-                Menu("Transitions") { effectButtons(Effect.blends + Effect.slides) }
+                Menu("Transitions") { effectButtons(Effect.transitions) }
                 Menu("Titles") { effectButtons(Effect.titles) }
                 Menu("Start and End") { effectButtons(Effect.inOut) }
                 Menu("Picture Movement") { effectButtons(Effect.movements) }
@@ -3619,7 +3695,12 @@ enum Corner: String, Codable, CaseIterable, Identifiable {
 
 /// How one main-track clip changes into the next. Stored on the second clip; the two clips overlap while it runs.
 struct Transition: Codable, Equatable {
-    enum Kind: String, Codable, CaseIterable { case dissolve, fromLeft, fromRight, fromTop, fromBottom }
+    enum Kind: String, Codable, CaseIterable {
+        case dissolve, fromLeft, fromRight, fromTop, fromBottom
+        case bounceTop, bounceLeft, bounceRight, circle, wipeLeft, wipeRight, zoom      // since format 8
+
+        var isRecent: Bool { ![.dissolve, .fromLeft, .fromRight, .fromTop, .fromBottom].contains(self) }
+    }
     var kind: Kind
     var frames: Int
     var after: UUID               // the first clip; if the order changes, the transition no longer applies
@@ -3772,7 +3853,7 @@ enum TrimEdge { case left, right }
 // MARK: - Project
 
 struct Project: Codable, Equatable {
-    static let currentFormat = 7      // 5 speed and colour; 6 places and volume points; 7 markers, blurred bars, moving titles
+    static let currentFormat = 8      // 5 speed and colour; 6 places and volume points; 7 markers, blurred bars, moving titles; 8 more transitions
     static let audioTrackCount = 3
     static let frameRates = [24, 25, 30, 50, 60]
 
@@ -3806,6 +3887,9 @@ struct Project: Codable, Equatable {
         media = try c.decode([MediaItem].self, forKey: .media)
         markers = (try c.decodeIfPresent([Int].self, forKey: .markers) ?? []).filter { $0 >= 0 }.sorted()
     }
+
+    /// The oldest format that can hold this project, so that earlier versions of SimpleCut can open it whenever possible.
+    var neededFormat: Int { main.contains { $0.transition?.kind.isRecent == true } ? 8 : 7 }
 
     var isEmpty: Bool { main.isEmpty && extra.isEmpty && titles.isEmpty && audio.allSatisfy(\.isEmpty) }
     var trackIDs: [TrackID] { [.titles, .extra, .main] + audio.indices.map { .audio($0) } }
@@ -4410,6 +4494,24 @@ struct Drawing {
     /// A second, blurred copy behind the item: how to place it, and the area it fills.
     var backdrop: (transform: CGAffineTransform, window: CGRect)?
 
+    /// The part of the frame this item takes over completely, on black where it does not reach. For clips arriving over another one.
+    var card: Card?
+    struct Card {
+        var area: CGRect
+        var isRound = false
+    }
+
+    /// Resizes everything about a point.
+    mutating func scale(by factor: Double, about centre: CGPoint) {
+        let move = CGAffineTransform(translationX: -centre.x, y: -centre.y)
+            .concatenating(CGAffineTransform(scaleX: factor, y: factor))
+            .concatenating(CGAffineTransform(translationX: centre.x, y: centre.y))
+        transform = transform.concatenating(move)
+        window = window?.applying(move)
+        backdrop = backdrop.map { ($0.transform.concatenating(move), $0.window.applying(move)) }
+        card = card.map { Card(area: $0.area.applying(move), isRound: $0.isRound) }
+    }
+
     /// Shifts by whole pixels, so two clips pushing each other always meet exactly.
     mutating func shift(towards edge: Edge, by share: Double, of frame: CGSize, arriving: Bool) {
         let span = edge == .left || edge == .right ? frame.width : frame.height
@@ -4424,6 +4526,7 @@ struct Drawing {
         transform = transform.concatenating(move)
         window = window?.applying(move)
         backdrop = backdrop.map { ($0.transform.concatenating(move), $0.window.applying(move)) }
+        card = card.map { Card(area: $0.area.applying(move), isRound: $0.isRound) }
     }
 
     var size: CGSize {
@@ -4500,6 +4603,20 @@ final class Renderer: @unchecked Sendable {
                 image = image.composited(over: soft)
             }
             if let filter = item.filter { image = filter.onGPU(image) }
+            if let card = item.card {
+                let area = card.area.integral.intersection(frame)
+                guard !area.isEmpty else { continue }
+                image = image.composited(over: CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: area)).cropped(to: area)
+                if card.isRound {
+                    // Fades over one pixel, so the edge is smooth.
+                    let radius = card.area.width / 2
+                    let disc = CIFilter(name: "CIRadialGradient", parameters: [
+                        kCIInputCenterKey: CIVector(x: card.area.midX, y: card.area.midY), "inputRadius0": max(0, radius - 0.5), "inputRadius1": radius + 0.5,
+                        "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 1), "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)])?.outputImage
+                    guard let disc else { throw SimpleCutError("The circle could not be drawn.") }
+                    image = image.applyingFilter("CISourceInCompositing", parameters: [kCIInputBackgroundImageKey: disc.cropped(to: area)])
+                }
+            }
             if item.opacity < 1 {
                 image = image.applyingFilter("CIColorMatrix", parameters: [
                     "inputAVector": CIVector(x: 0, y: 0, z: 0, w: max(0, item.opacity))])
@@ -4530,6 +4647,31 @@ final class Renderer: @unchecked Sendable {
         for item in items {
             canvas.saveGState()
             defer { canvas.restoreGState() }
+            var item = item
+            var isGrouped = false
+            if let card = item.card {
+                canvas.clip(to: card.area.integral)
+                // The clip and its black must fade, and be cut to a circle, as one picture.
+                isGrouped = item.opacity < 1 || card.isRound
+                if isGrouped {
+                    canvas.setAlpha(max(0, item.opacity))
+                    canvas.beginTransparencyLayer(auxiliaryInfo: nil)
+                    item.opacity = 1
+                }
+                canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            defer {
+                if isGrouped {
+                    if let card = item.card, card.isRound {
+                        // Rubs out everything around the circle. Clipping to it instead would leave a dark rim.
+                        canvas.setBlendMode(.clear)
+                        canvas.addRect(card.area.integral.insetBy(dx: -1, dy: -1))
+                        canvas.addEllipse(in: card.area)
+                        canvas.fillPath(using: .evenOdd)
+                    }
+                    canvas.endTransparencyLayer()
+                }
+            }
             if item.filter != nil || item.backdrop != nil {
                 // Draw the item alone with whatever is behind it, change its colours, then put it in place.
                 guard let own = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -4542,6 +4684,7 @@ final class Renderer: @unchecked Sendable {
                 plain.adds = false
                 plain.filter = nil
                 plain.backdrop = nil
+                plain.card = nil
                 if let backdrop = item.backdrop { try Backdrop.draw(plain, backdrop.transform, backdrop.window, in: own) }
                 try place(plain, in: own)
                 item.filter?.onProcessor(data.assumingMemoryBound(to: UInt8.self), width: width, height: height, rowBytes: own.bytesPerRow)
@@ -4551,6 +4694,8 @@ final class Renderer: @unchecked Sendable {
                 canvas.interpolationQuality = .none
                 canvas.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             } else {
+                canvas.saveGState()
+                defer { canvas.restoreGState() }
                 try place(item, in: canvas)
             }
         }
@@ -4695,7 +4840,7 @@ struct Layer {
     }
     /// Arriving in, or leaving, the frame over a number of frames.
     struct Passage {
-        enum Kind { case dissolve, slide(Edge) }
+        enum Kind { case dissolve, slide(Edge), bounce(Edge), circle, wipe(Edge), zoom }
         var kind: Kind
         var frames: Int
     }
@@ -4733,6 +4878,22 @@ struct Layer {
                 result.opacity *= progress
                 result.adds = true
             case .slide(let edge): result.shift(towards: edge, by: 1 - Layer.eased(progress), of: frame, arriving: true)
+            // The rest lie on top of the old clip, so they bring their own black for any bars.
+            case .bounce(let edge):
+                result.card = .init(area: CGRect(origin: .zero, size: frame))
+                result.shift(towards: edge, by: Layer.bounced(progress), of: frame, arriving: true)
+            case .circle:
+                let radius = Layer.eased(progress) * (hypot(frame.width, frame.height) / 2 + 2)
+                result.card = .init(area: CGRect(x: frame.width / 2 - radius, y: frame.height / 2 - radius, width: radius * 2, height: radius * 2), isRound: true)
+            case .wipe(let edge):
+                let width = (frame.width * Layer.eased(progress)).rounded()
+                result.card = .init(area: CGRect(x: edge == .left ? 0 : frame.width - width, y: 0, width: width, height: frame.height))
+            case .zoom:
+                // Blends in while the old clip is at its fastest, then slows down into place. The frame is always full.
+                let left = 1 - min(1, max(0, (progress - 0.35) / 0.65))
+                result.card = .init(area: CGRect(origin: .zero, size: frame))
+                result.scale(by: 1 + left * left * left, about: CGPoint(x: frame.width / 2, y: frame.height / 2))
+                result.opacity *= Layer.eased(min(1, max(0, (progress - 0.35) / 0.25)))
             }
         }
         if let exit, now >= clip.end - exit.frames {
@@ -4740,12 +4901,32 @@ struct Layer {
             switch exit.kind {
             case .dissolve: result.opacity *= 1 - progress
             case .slide(let edge): result.shift(towards: edge, by: Layer.eased(progress), of: frame, arriving: false)
+            case .bounce, .circle, .wipe: break
+            case .zoom:
+                let share = min(1, progress / 0.6)      // covered by the new clip from then on
+                result.scale(by: 1 + 2 * share * share, about: CGPoint(x: frame.width / 2, y: frame.height / 2))
             }
         }
         return result.opacity > 0 ? result : nil
     }
 
     static func eased(_ x: Double) -> Double { x * x * (3 - 2 * x) }
+
+    /// How far from its resting place a dropped thing is, from 1 to 0: a fall, then three bounces, each lower and shorter.
+    static func bounced(_ x: Double) -> Double {
+        let heights = [0.22, 0.06, 0.015]
+        // A bounce to a height takes twice as long as falling from it, and falling time grows with the square root.
+        let whole = 1 + heights.reduce(0) { $0 + 2 * $1.squareRoot() }
+        var time = min(max(x, 0), 1) * whole
+        if time < 1 { return 1 - time * time }
+        time -= 1
+        for height in heights {
+            let half = height.squareRoot()
+            if time < 2 * half { return max(0, height - (time - half) * (time - half)) }
+            time -= 2 * half
+        }
+        return 0
+    }
 
     /// Fits the chosen part of the picture inside the frame, or inside its corner box. Moving pictures fill it instead.
     func placed(_ upright: Drawing, in frame: CGSize, at now: Int) -> Drawing {
@@ -5331,6 +5512,19 @@ enum SelfTest {
         check(project.clips(on: .main).map(\.start) == [0, 80, 110] && project.total == 190, "Transitions overlap their two clips")
         check(project.joins == [0, 80, 110, 190] && project.mainIndex(near: 105) == 2, "Joins are found with transitions")
 
+        let path = (0...1000).map { Layer.bounced(Double($0) / 1000) }
+        let landings = zip(path, path.dropFirst()).filter { $0 < 0.004 && $1 > $0 && $1 < 0.01 }.count
+        check(path[0] == 1 && path[1000] < 0.001 && path.allSatisfy { $0 >= 0 && $0 <= 1 } && path[380...].max()! < 0.23 && landings >= 3,
+              "A bounce falls, bounces lower each time and comes to rest", "\(landings) \(path[380...].max()!)")
+        check(project.neededFormat == 7, "Projects without new transitions still open in earlier versions")
+        for effect in Effect.bounces + Effect.reveals {
+            var newer = project
+            newer.apply(effect, to: ids[0], frames: 20)
+            let again = try? JSONDecoder().decode(Project.self, from: JSONEncoder().encode(newer))
+            check(newer.neededFormat == 8 && newer.total == project.total && again?.main[1].transition?.kind == effect.transition && again == newer,
+                  "\(effect.label) is saved with the project")
+        }
+
         var cut = project
         check(cut.cut(ids[0], at: 90) == nil && cut.cut(ids[1], at: 90) == nil && cut.cut(ids[1], at: 110) == nil, "No cut inside a transition")
         let part = cut.cut(ids[1], at: 105)
@@ -5759,6 +5953,8 @@ enum SelfTest {
         let good = folder.appendingPathComponent("Good.simplecut")
         try storage.saveProject(project, to: good)
         check(try storage.loadProject(good) == project, "Save and open a project, with Romanian letters")
+        let written = try JSONSerialization.jsonObject(with: Data(contentsOf: good)) as? [String: Any]
+        check(written?["format"] as? Int == 7, "A plain project is written so that SimpleCut 1.1 can open it")
         for length in 1...25 { project.main[0].length = length; try storage.saveProject(project, to: good) }
         check(try FileManager.default.contentsOfDirectory(atPath: storage.backupsURL.path).count == Storage.backupLimit,
               "Backups are made and old ones tidied")
@@ -6112,6 +6308,60 @@ enum SelfTest {
             check(close(frame.at(new.0, new.1)[0], 80) && close(frame.at(old.0, old.1)[0], 200) && line.allSatisfy { $0 > 70 },
                   "Slide \(effect.label.lowercased()) (\(label))", "\(frame.at(new.0, new.1)) \(frame.at(old.0, old.1)) \(line.min() ?? 0)")
         }
+
+        // Bounces: part of the way down at frame 43, risen again at 49, at rest from 60. "Far" is the side it moves towards.
+        for (effect, far, near) in [(Effect.bounceTop, (0.5, 0.95), (0.5, 0.1)), (.bounceLeft, (0.95, 0.5), (0.1, 0.5)), (.bounceRight, (0.05, 0.5), (0.9, 0.5))] {
+            let falling = try await transition(effect, at: 43), risen = try await transition(effect, at: 49), still = try await transition(effect, at: 60)
+            check(close(falling.at(near.0, near.1)[0], 80) && close(falling.at(0.5, 0.5)[0], 200) && close(risen.at(0.5, 0.5)[0], 80)
+                  && close(risen.at(far.0, far.1)[0], 200) && close(still.at(far.0, far.1)[0], 80),
+                  "\(effect.label) (\(label))", "\(falling.at(near.0, near.1)) \(falling.at(0.5, 0.5)) \(risen.at(0.5, 0.5)) \(risen.at(far.0, far.1))")
+        }
+        // Each other one at frame 49: a place that shows the new clip, and one that still shows the old.
+        for (effect, new, old) in [(Effect.circle, (0.7, 0.5), (0.8, 0.5)), (.wipeLeft, (0.4, 0.5), (0.53, 0.5)), (.wipeRight, (0.6, 0.5), (0.47, 0.5))] {
+            let frame = try await transition(effect, at: 49)
+            // Every pixel of many rows. A thin dark rim is only a little darker than the new clip, so the limit is tight.
+            let line = stride(from: 200, to: 900, by: 13).flatMap { row in
+                (0..<1920).map { frame.at((Double($0) + 0.5) / 1920, (Double(row) + 0.5) / 1080)[0] }
+            }
+            check(close(frame.at(new.0, new.1)[0], 80) && close(frame.at(old.0, old.1)[0], 200) && line.allSatisfy { $0 >= 77 },
+                  "\(effect.label) (\(label))", "\(frame.at(new.0, new.1)) \(frame.at(old.0, old.1)) \(line.min() ?? 0)")
+        }
+        var zoomed: [[Int]] = []
+        for number in [43, 48, 50, 58] {
+            let frame = try await transition(.zoomThrough, at: number)
+            zoomed.append([(0.5, 0.5), (0.001, 0.001), (0.999, 0.999)].map { frame.at($0.0, $0.1)[0] })
+        }
+        check(zoomed[0].allSatisfy { close($0, 200) } && zoomed[3].allSatisfy { close($0, 80) } && zoomed.joined().allSatisfy { $0 > 70 && $0 < 210 }
+              && zoomed[1][0] > zoomed[2][0], "Zoom always fills the frame (\(label))", "\(zoomed)")
+        // A tall picture has black at its sides, and the old clip must not show through there.
+        var tall = project
+        tall.insertMain(tall.newClip(for: items[0]), at: 0)
+        tall.insertMain(tall.newClip(for: items[2]), at: 1)
+        for effect in Effect.bounces + Effect.reveals {
+            tall.apply(effect, to: tall.main[0].id, frames: 20)
+            let frame = try await Frame(try await preview(tall), 58)
+            check(frame.at(0.1, 0.3).max()! < 12 && frame.at(0.9, 0.3).max()! < 12 && frame.at(0.5, 0.3).max()! > 120,
+                  "\(effect.label) brings its own black bars (\(label))", "\(frame.at(0.1, 0.3)) \(frame.at(0.9, 0.3))")
+        }
+        // Speed, with real frames of both films in every picture.
+        var slowest = (rate: Double.infinity, name: "")
+        for effect in [Effect.bounceTop, .circle, .wipeLeft, .zoomThrough] {
+            var changed = pair
+            changed.apply(effect, to: first, frames: 20)
+            let built = try await Builder.build(changed, size: full, highQuality: false)
+            let reader = try AVAssetReader(asset: built.composition)
+            reader.timeRange = CMTimeRange(start: CMTime(value: 40, timescale: 25), duration: CMTime(value: 20, timescale: 25))
+            let output = AVAssetReaderVideoCompositionOutput(videoTracks: built.composition.tracks(withMediaType: .video), videoSettings: nil)
+            output.videoComposition = built.videoComposition
+            reader.add(output)
+            guard reader.startReading(), output.copyNextSampleBuffer() != nil else { throw reader.error ?? SimpleCutError("Nothing could be read.") }
+            let begun = Date()
+            var count = 0
+            while output.copyNextSampleBuffer() != nil { count += 1 }
+            let rate = Double(count) / Date().timeIntervalSince(begun)
+            if rate < slowest.rate { slowest = (rate, effect.label) }
+        }
+        print(String(format: "  INFO  Slowest new transition: %@, %.0f frames a second (%@). 25 or more plays smoothly.", slowest.name, slowest.rate, label))
 
         // Pictures: green then blue, from top to bottom (tall) or left to right (wide).
         for movement in Movement.allCases {
@@ -8510,7 +8760,7 @@ final class TimelineNSView: NSView {
         menu.addItem(.separator())
 
         if several {
-            effects("Transitions", Effect.blends + Effect.slides)
+            effects("Transitions", Effect.transitions)
         } else if project.track(of: id) == .main {
             for (title, atStart) in [("Transition to Next Clip", false), ("Transition from Previous Clip", true)] {
                 let possible = project.canApply(.dissolve, to: id, atStart: atStart)
@@ -8518,7 +8768,7 @@ final class TimelineNSView: NSView {
                 guard possible else { continue }
                 let incoming = atStart ? id : project.clipAfter(id)
                 let current = project.clip(incoming)?.transition?.kind
-                for effect in Effect.blends + Effect.slides {
+                for effect in Effect.transitions {
                     add(effect.label, to: inner, ticked: current != nil && effect.transition == current) {
                         model.apply(effect, to: id, atStart: atStart)
                     }
@@ -10246,8 +10496,8 @@ cat > "$NEW/Contents/Info.plist" <<'SIMPLECUT_END'
   <key>CFBundleExecutable</key><string>SimpleCut</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.1</string>
-  <key>CFBundleVersion</key><string>18</string>
+  <key>CFBundleShortVersionString</key><string>1.2</string>
+  <key>CFBundleVersion</key><string>19</string>
   <key>CFBundleDevelopmentRegion</key><string>en-GB</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>

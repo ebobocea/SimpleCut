@@ -297,11 +297,11 @@ enum Builder {
         // Transitions with the neighbouring clips replace the clip's own slides.
         let shared = project.shared(clip.id)
         if shared.before > 0, let kind = clip.transition?.kind {
-            layer.enter = .init(kind: kind.edge.map { .slide($0) } ?? .dissolve, frames: shared.before)
+            layer.enter = .init(kind: kind.arrival, frames: shared.before)
         }
         if shared.after > 0, let i = project.main.firstIndex(where: { $0.id == clip.id }),
            let kind = project.main[i + 1].transition?.kind {
-            layer.exit = .init(kind: kind.edge.map { .slide($0.opposite) } ?? .dissolve, frames: shared.after)
+            layer.exit = .init(kind: kind.departure, frames: shared.after)
         }
         return layer
     }

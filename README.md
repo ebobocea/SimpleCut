@@ -60,7 +60,7 @@ The same app works on Apple silicon and Intel Macs. It doesn't need Rosetta.
 ## What it does
 
 - Trim, cut, move and copy clips on a timeline, with undo, autosave and backups
-- Dissolves, slides and fades
+- Transitions: dissolves, slides, bounces, wipes, circles and zooms, plus fades
 - Titles, picture in picture and green screen
 - Colours, crop, rotate, speed and freeze frames
 - Photos that zoom and drift, and blurred backgrounds instead of black bars

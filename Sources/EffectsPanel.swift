@@ -49,6 +49,8 @@ struct EffectsPanel: View {
     @ViewBuilder private var transitions: some View {
         section("Blend", Effect.blends)
         section("Slide: the next clip comes in", Effect.slides)
+        section("Bounce: it drops in and settles", Effect.bounces)
+        section("Reveal: it appears in place", Effect.reveals)
         length
         hint("Drag a tile near the join between two clips on the main track. Or select a clip and click a tile to use it at the end of that clip.")
         hint("The two clips overlap during a transition, so the video gets that much shorter.")
@@ -303,7 +305,7 @@ struct EffectTile: View {
         VStack(spacing: 4) {
             EffectPicture(effect: effect).frame(width: 74, height: 42).clipShape(RoundedRectangle(cornerRadius: 5))
                 .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.2)))
-            Text(effect.label).font(.caption).lineLimit(1).fixedSize()
+            Text(effect.tileLabel).font(.caption).lineLimit(1).fixedSize()
         }
         .frame(width: 76)
         .opacity(isEnabled ? 1 : 0.45)
@@ -342,6 +344,19 @@ struct EffectPicture: View {
         case .fromRight: arrival("arrow.left", .trailing)
         case .fromTop: arrival("arrow.down", .top)
         case .fromBottom: arrival("arrow.up", .bottom)
+        case .bounceTop: bounce([CGPoint(x: 14, y: 2), CGPoint(x: 28, y: 36), CGPoint(x: 41, y: 16), CGPoint(x: 52, y: 36), CGPoint(x: 60, y: 28), CGPoint(x: 66, y: 36)])
+        case .bounceLeft: bounce([CGPoint(x: 4, y: 7), CGPoint(x: 66, y: 15), CGPoint(x: 38, y: 22), CGPoint(x: 66, y: 28), CGPoint(x: 54, y: 32), CGPoint(x: 66, y: 36)])
+        case .bounceRight: bounce([CGPoint(x: 70, y: 7), CGPoint(x: 8, y: 15), CGPoint(x: 36, y: 22), CGPoint(x: 8, y: 28), CGPoint(x: 20, y: 32), CGPoint(x: 8, y: 36)])
+        case .circle: ZStack { blue; Circle().fill(orange).frame(width: 30, height: 30) }
+        case .wipeLeft: wipe(.leading)
+        case .wipeRight: wipe(.trailing)
+        case .zoomThrough:
+            ZStack {
+                blue
+                orange.frame(width: 28, height: 16)
+                Rectangle().stroke(Color.white.opacity(0.5)).frame(width: 46, height: 26)
+                Rectangle().stroke(Color.white.opacity(0.3)).frame(width: 62, height: 35)
+            }
         case .slideIn: symbol("arrow.right.to.line")
         case .slideOut: symbol("arrow.right.square")
         case .zoomIn: symbol("plus.magnifyingglass")
@@ -362,6 +377,22 @@ struct EffectPicture: View {
             orange.frame(width: side == .leading || side == .trailing ? 37 : 74, height: side == .top || side == .bottom ? 21 : 42)
             Image(systemName: arrow).font(.system(size: 14, weight: .bold)).foregroundColor(.white)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+    /// The path of a bounce, ending in a ball at rest.
+    private func bounce(_ points: [CGPoint]) -> some View {
+        ZStack {
+            blue
+            Path { $0.addLines(points) }.stroke(Color.white.opacity(0.8), style: StrokeStyle(lineWidth: 1.5, lineJoin: .round, dash: [3, 2]))
+            Circle().fill(orange).frame(width: 11, height: 11).position(points.last ?? .zero)
+        }
+    }
+    /// The old clip uncovered from one side, with a clear edge.
+    private func wipe(_ side: Alignment) -> some View {
+        ZStack(alignment: side) {
+            blue
+            orange.frame(width: 37)
+            Rectangle().fill(Color.white).frame(width: 2).frame(maxWidth: .infinity)
         }
     }
     private func symbol(_ name: String) -> some View {

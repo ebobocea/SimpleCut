@@ -106,7 +106,7 @@ struct SimpleCutApp: App {
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                 Divider()
                 Button("Add Dissolve") { model.addDissolve() }.keyboardShortcut("d").disabled(model.project.main.count < 2)
-                Menu("Transitions") { effectButtons(Effect.blends + Effect.slides) }
+                Menu("Transitions") { effectButtons(Effect.transitions) }
                 Menu("Titles") { effectButtons(Effect.titles) }
                 Menu("Start and End") { effectButtons(Effect.inOut) }
                 Menu("Picture Movement") { effectButtons(Effect.movements) }

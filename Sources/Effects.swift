@@ -3,6 +3,7 @@ import Foundation
 /// Everything the side panel offers. Only finished effects are listed here.
 enum Effect: String, CaseIterable, Identifiable {
     case dissolve, fadeThroughBlack, fromLeft, fromRight, fromTop, fromBottom
+    case bounceTop, bounceLeft, bounceRight, circle, wipeLeft, wipeRight, zoomThrough
     case titleCentre, titleBottom, titleTop
     case fadeFromBlack, fadeToBlack, slideIn, slideOut
     case zoomIn, zoomOut, moveLeft, moveRight, moveUp, moveDown
@@ -11,12 +12,15 @@ enum Effect: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     static let blends: [Effect] = [.dissolve, .fadeThroughBlack]
     static let slides: [Effect] = [.fromLeft, .fromRight, .fromTop, .fromBottom]
+    static let bounces: [Effect] = [.bounceTop, .bounceLeft, .bounceRight]
+    static let reveals: [Effect] = [.circle, .zoomThrough, .wipeLeft, .wipeRight]
+    static let transitions = blends + slides + bounces + reveals
     static let titles: [Effect] = [.titleCentre, .titleBottom, .titleTop]
     static let inOut: [Effect] = [.fadeFromBlack, .fadeToBlack, .slideIn, .slideOut]
     static let movements: [Effect] = [.zoomIn, .zoomOut, .moveLeft, .moveRight, .moveUp, .moveDown]
     static let sound: [Effect] = [.soundFadeIn, .soundFadeOut]
 
-    var isTransition: Bool { Effect.blends.contains(self) || Effect.slides.contains(self) }
+    var isTransition: Bool { Effect.transitions.contains(self) }
 
     var label: String {
         switch self {
@@ -26,6 +30,13 @@ enum Effect: String, CaseIterable, Identifiable {
         case .fromRight: return "From right"
         case .fromTop: return "From top"
         case .fromBottom: return "From bottom"
+        case .bounceTop: return "Bounce from top"
+        case .bounceLeft: return "Bounce from left"
+        case .bounceRight: return "Bounce from right"
+        case .circle: return "Circle"
+        case .wipeLeft: return "Wipe from left"
+        case .wipeRight: return "Wipe from right"
+        case .zoomThrough: return "Zoom"
         case .titleCentre: return "Centre title"
         case .titleBottom: return "Lower title"
         case .titleTop: return "Top title"
@@ -43,12 +54,26 @@ enum Effect: String, CaseIterable, Identifiable {
         case .soundFadeOut: return "Sound out"
         }
     }
+    /// Short enough for a tile, whose heading already says that it bounces.
+    var tileLabel: String {
+        switch self {
+        case .bounceTop: return "From top"
+        case .bounceLeft: return "From left"
+        case .bounceRight: return "From right"
+        default: return label
+        }
+    }
     var help: String {
         switch self {
         case .dissolve: return "One clip melts into the next (⌘D). Drag it near the join between two clips."
         case .fadeThroughBlack: return "The picture goes dark, then the next clip appears. Drag it near a join."
         case .fromLeft, .fromRight, .fromTop, .fromBottom:
             return "The next clip pushes the old one out. Drag it near the join between two clips."
+        case .bounceTop, .bounceLeft, .bounceRight:
+            return "The next clip drops in over the old one and bounces until it settles. Best at one second or longer."
+        case .circle: return "A circle opens from the middle and shows the next clip."
+        case .wipeLeft, .wipeRight: return "An edge moves across and uncovers the next clip. Neither clip moves."
+        case .zoomThrough: return "The picture rushes in, and the next clip appears out of it and settles."
         case .titleCentre, .titleBottom, .titleTop: return "Adds a title at the playhead. Or drag it to the Titles track."
         case .fadeFromBlack: return "Fades the selected clip in, from black on the main track."
         case .fadeToBlack: return "Fades the selected clip out, to black on the main track."
@@ -75,6 +100,13 @@ enum Effect: String, CaseIterable, Identifiable {
         case .fromRight: return .fromRight
         case .fromTop: return .fromTop
         case .fromBottom: return .fromBottom
+        case .bounceTop: return .bounceTop
+        case .bounceLeft: return .bounceLeft
+        case .bounceRight: return .bounceRight
+        case .circle: return .circle
+        case .wipeLeft: return .wipeLeft
+        case .wipeRight: return .wipeRight
+        case .zoomThrough: return .zoom
         default: return nil
         }
     }
@@ -93,15 +125,27 @@ enum Effect: String, CaseIterable, Identifiable {
 
 extension Transition.Kind {
     var label: String { Effect.allCases.first { $0.transition == self }?.label ?? rawValue }
-    /// The side the new clip comes from; nil for a dissolve.
-    var edge: Edge? {
+    /// What the new clip does while the two share the screen.
+    var arrival: Layer.Passage.Kind {
         switch self {
-        case .dissolve: return nil
-        case .fromLeft: return .left
-        case .fromRight: return .right
-        case .fromTop: return .top
-        case .fromBottom: return .bottom
+        case .dissolve: return .dissolve
+        case .fromLeft: return .slide(.left)
+        case .fromRight: return .slide(.right)
+        case .fromTop: return .slide(.top)
+        case .fromBottom: return .slide(.bottom)
+        case .bounceTop: return .bounce(.top)
+        case .bounceLeft: return .bounce(.left)
+        case .bounceRight: return .bounce(.right)
+        case .circle: return .circle
+        case .wipeLeft: return .wipe(.left)
+        case .wipeRight: return .wipe(.right)
+        case .zoom: return .zoom
         }
+    }
+    /// What the old clip does meanwhile. Under a bounce, circle or wipe it simply stays where it is.
+    var departure: Layer.Passage.Kind {
+        if case .slide(let edge) = arrival { return .slide(edge.opposite) }
+        return arrival
     }
 }
 extension Movement {

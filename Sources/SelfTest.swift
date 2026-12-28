@@ -173,6 +173,19 @@ enum SelfTest {
         check(project.clips(on: .main).map(\.start) == [0, 80, 110] && project.total == 190, "Transitions overlap their two clips")
         check(project.joins == [0, 80, 110, 190] && project.mainIndex(near: 105) == 2, "Joins are found with transitions")
 
+        let path = (0...1000).map { Layer.bounced(Double($0) / 1000) }
+        let landings = zip(path, path.dropFirst()).filter { $0 < 0.004 && $1 > $0 && $1 < 0.01 }.count
+        check(path[0] == 1 && path[1000] < 0.001 && path.allSatisfy { $0 >= 0 && $0 <= 1 } && path[380...].max()! < 0.23 && landings >= 3,
+              "A bounce falls, bounces lower each time and comes to rest", "\(landings) \(path[380...].max()!)")
+        check(project.neededFormat == 7, "Projects without new transitions still open in earlier versions")
+        for effect in Effect.bounces + Effect.reveals {
+            var newer = project
+            newer.apply(effect, to: ids[0], frames: 20)
+            let again = try? JSONDecoder().decode(Project.self, from: JSONEncoder().encode(newer))
+            check(newer.neededFormat == 8 && newer.total == project.total && again?.main[1].transition?.kind == effect.transition && again == newer,
+                  "\(effect.label) is saved with the project")
+        }
+
         var cut = project
         check(cut.cut(ids[0], at: 90) == nil && cut.cut(ids[1], at: 90) == nil && cut.cut(ids[1], at: 110) == nil, "No cut inside a transition")
         let part = cut.cut(ids[1], at: 105)
@@ -601,6 +614,8 @@ enum SelfTest {
         let good = folder.appendingPathComponent("Good.simplecut")
         try storage.saveProject(project, to: good)
         check(try storage.loadProject(good) == project, "Save and open a project, with Romanian letters")
+        let written = try JSONSerialization.jsonObject(with: Data(contentsOf: good)) as? [String: Any]
+        check(written?["format"] as? Int == 7, "A plain project is written so that SimpleCut 1.1 can open it")
         for length in 1...25 { project.main[0].length = length; try storage.saveProject(project, to: good) }
         check(try FileManager.default.contentsOfDirectory(atPath: storage.backupsURL.path).count == Storage.backupLimit,
               "Backups are made and old ones tidied")
@@ -954,6 +969,60 @@ enum SelfTest {
             check(close(frame.at(new.0, new.1)[0], 80) && close(frame.at(old.0, old.1)[0], 200) && line.allSatisfy { $0 > 70 },
                   "Slide \(effect.label.lowercased()) (\(label))", "\(frame.at(new.0, new.1)) \(frame.at(old.0, old.1)) \(line.min() ?? 0)")
         }
+
+        // Bounces: part of the way down at frame 43, risen again at 49, at rest from 60. "Far" is the side it moves towards.
+        for (effect, far, near) in [(Effect.bounceTop, (0.5, 0.95), (0.5, 0.1)), (.bounceLeft, (0.95, 0.5), (0.1, 0.5)), (.bounceRight, (0.05, 0.5), (0.9, 0.5))] {
+            let falling = try await transition(effect, at: 43), risen = try await transition(effect, at: 49), still = try await transition(effect, at: 60)
+            check(close(falling.at(near.0, near.1)[0], 80) && close(falling.at(0.5, 0.5)[0], 200) && close(risen.at(0.5, 0.5)[0], 80)
+                  && close(risen.at(far.0, far.1)[0], 200) && close(still.at(far.0, far.1)[0], 80),
+                  "\(effect.label) (\(label))", "\(falling.at(near.0, near.1)) \(falling.at(0.5, 0.5)) \(risen.at(0.5, 0.5)) \(risen.at(far.0, far.1))")
+        }
+        // Each other one at frame 49: a place that shows the new clip, and one that still shows the old.
+        for (effect, new, old) in [(Effect.circle, (0.7, 0.5), (0.8, 0.5)), (.wipeLeft, (0.4, 0.5), (0.53, 0.5)), (.wipeRight, (0.6, 0.5), (0.47, 0.5))] {
+            let frame = try await transition(effect, at: 49)
+            // Every pixel of many rows. A thin dark rim is only a little darker than the new clip, so the limit is tight.
+            let line = stride(from: 200, to: 900, by: 13).flatMap { row in
+                (0..<1920).map { frame.at((Double($0) + 0.5) / 1920, (Double(row) + 0.5) / 1080)[0] }
+            }
+            check(close(frame.at(new.0, new.1)[0], 80) && close(frame.at(old.0, old.1)[0], 200) && line.allSatisfy { $0 >= 77 },
+                  "\(effect.label) (\(label))", "\(frame.at(new.0, new.1)) \(frame.at(old.0, old.1)) \(line.min() ?? 0)")
+        }
+        var zoomed: [[Int]] = []
+        for number in [43, 48, 50, 58] {
+            let frame = try await transition(.zoomThrough, at: number)
+            zoomed.append([(0.5, 0.5), (0.001, 0.001), (0.999, 0.999)].map { frame.at($0.0, $0.1)[0] })
+        }
+        check(zoomed[0].allSatisfy { close($0, 200) } && zoomed[3].allSatisfy { close($0, 80) } && zoomed.joined().allSatisfy { $0 > 70 && $0 < 210 }
+              && zoomed[1][0] > zoomed[2][0], "Zoom always fills the frame (\(label))", "\(zoomed)")
+        // A tall picture has black at its sides, and the old clip must not show through there.
+        var tall = project
+        tall.insertMain(tall.newClip(for: items[0]), at: 0)
+        tall.insertMain(tall.newClip(for: items[2]), at: 1)
+        for effect in Effect.bounces + Effect.reveals {
+            tall.apply(effect, to: tall.main[0].id, frames: 20)
+            let frame = try await Frame(try await preview(tall), 58)
+            check(frame.at(0.1, 0.3).max()! < 12 && frame.at(0.9, 0.3).max()! < 12 && frame.at(0.5, 0.3).max()! > 120,
+                  "\(effect.label) brings its own black bars (\(label))", "\(frame.at(0.1, 0.3)) \(frame.at(0.9, 0.3))")
+        }
+        // Speed, with real frames of both films in every picture.
+        var slowest = (rate: Double.infinity, name: "")
+        for effect in [Effect.bounceTop, .circle, .wipeLeft, .zoomThrough] {
+            var changed = pair
+            changed.apply(effect, to: first, frames: 20)
+            let built = try await Builder.build(changed, size: full, highQuality: false)
+            let reader = try AVAssetReader(asset: built.composition)
+            reader.timeRange = CMTimeRange(start: CMTime(value: 40, timescale: 25), duration: CMTime(value: 20, timescale: 25))
+            let output = AVAssetReaderVideoCompositionOutput(videoTracks: built.composition.tracks(withMediaType: .video), videoSettings: nil)
+            output.videoComposition = built.videoComposition
+            reader.add(output)
+            guard reader.startReading(), output.copyNextSampleBuffer() != nil else { throw reader.error ?? SimpleCutError("Nothing could be read.") }
+            let begun = Date()
+            var count = 0
+            while output.copyNextSampleBuffer() != nil { count += 1 }
+            let rate = Double(count) / Date().timeIntervalSince(begun)
+            if rate < slowest.rate { slowest = (rate, effect.label) }
+        }
+        print(String(format: "  INFO  Slowest new transition: %@, %.0f frames a second (%@). 25 or more plays smoothly.", slowest.name, slowest.rate, label))
 
         // Pictures: green then blue, from top to bottom (tall) or left to right (wide).
         for movement in Movement.allCases {

@@ -26,6 +26,24 @@ struct Drawing {
     /// A second, blurred copy behind the item: how to place it, and the area it fills.
     var backdrop: (transform: CGAffineTransform, window: CGRect)?
 
+    /// The part of the frame this item takes over completely, on black where it does not reach. For clips arriving over another one.
+    var card: Card?
+    struct Card {
+        var area: CGRect
+        var isRound = false
+    }
+
+    /// Resizes everything about a point.
+    mutating func scale(by factor: Double, about centre: CGPoint) {
+        let move = CGAffineTransform(translationX: -centre.x, y: -centre.y)
+            .concatenating(CGAffineTransform(scaleX: factor, y: factor))
+            .concatenating(CGAffineTransform(translationX: centre.x, y: centre.y))
+        transform = transform.concatenating(move)
+        window = window?.applying(move)
+        backdrop = backdrop.map { ($0.transform.concatenating(move), $0.window.applying(move)) }
+        card = card.map { Card(area: $0.area.applying(move), isRound: $0.isRound) }
+    }
+
     /// Shifts by whole pixels, so two clips pushing each other always meet exactly.
     mutating func shift(towards edge: Edge, by share: Double, of frame: CGSize, arriving: Bool) {
         let span = edge == .left || edge == .right ? frame.width : frame.height
@@ -40,6 +58,7 @@ struct Drawing {
         transform = transform.concatenating(move)
         window = window?.applying(move)
         backdrop = backdrop.map { ($0.transform.concatenating(move), $0.window.applying(move)) }
+        card = card.map { Card(area: $0.area.applying(move), isRound: $0.isRound) }
     }
 
     var size: CGSize {
@@ -116,6 +135,20 @@ final class Renderer: @unchecked Sendable {
                 image = image.composited(over: soft)
             }
             if let filter = item.filter { image = filter.onGPU(image) }
+            if let card = item.card {
+                let area = card.area.integral.intersection(frame)
+                guard !area.isEmpty else { continue }
+                image = image.composited(over: CIImage(color: CIColor(red: 0, green: 0, blue: 0)).cropped(to: area)).cropped(to: area)
+                if card.isRound {
+                    // Fades over one pixel, so the edge is smooth.
+                    let radius = card.area.width / 2
+                    let disc = CIFilter(name: "CIRadialGradient", parameters: [
+                        kCIInputCenterKey: CIVector(x: card.area.midX, y: card.area.midY), "inputRadius0": max(0, radius - 0.5), "inputRadius1": radius + 0.5,
+                        "inputColor0": CIColor(red: 1, green: 1, blue: 1, alpha: 1), "inputColor1": CIColor(red: 0, green: 0, blue: 0, alpha: 0)])?.outputImage
+                    guard let disc else { throw SimpleCutError("The circle could not be drawn.") }
+                    image = image.applyingFilter("CISourceInCompositing", parameters: [kCIInputBackgroundImageKey: disc.cropped(to: area)])
+                }
+            }
             if item.opacity < 1 {
                 image = image.applyingFilter("CIColorMatrix", parameters: [
                     "inputAVector": CIVector(x: 0, y: 0, z: 0, w: max(0, item.opacity))])
@@ -146,6 +179,31 @@ final class Renderer: @unchecked Sendable {
         for item in items {
             canvas.saveGState()
             defer { canvas.restoreGState() }
+            var item = item
+            var isGrouped = false
+            if let card = item.card {
+                canvas.clip(to: card.area.integral)
+                // The clip and its black must fade, and be cut to a circle, as one picture.
+                isGrouped = item.opacity < 1 || card.isRound
+                if isGrouped {
+                    canvas.setAlpha(max(0, item.opacity))
+                    canvas.beginTransparencyLayer(auxiliaryInfo: nil)
+                    item.opacity = 1
+                }
+                canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            defer {
+                if isGrouped {
+                    if let card = item.card, card.isRound {
+                        // Rubs out everything around the circle. Clipping to it instead would leave a dark rim.
+                        canvas.setBlendMode(.clear)
+                        canvas.addRect(card.area.integral.insetBy(dx: -1, dy: -1))
+                        canvas.addEllipse(in: card.area)
+                        canvas.fillPath(using: .evenOdd)
+                    }
+                    canvas.endTransparencyLayer()
+                }
+            }
             if item.filter != nil || item.backdrop != nil {
                 // Draw the item alone with whatever is behind it, change its colours, then put it in place.
                 guard let own = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -158,6 +216,7 @@ final class Renderer: @unchecked Sendable {
                 plain.adds = false
                 plain.filter = nil
                 plain.backdrop = nil
+                plain.card = nil
                 if let backdrop = item.backdrop { try Backdrop.draw(plain, backdrop.transform, backdrop.window, in: own) }
                 try place(plain, in: own)
                 item.filter?.onProcessor(data.assumingMemoryBound(to: UInt8.self), width: width, height: height, rowBytes: own.bytesPerRow)
@@ -167,6 +226,8 @@ final class Renderer: @unchecked Sendable {
                 canvas.interpolationQuality = .none
                 canvas.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             } else {
+                canvas.saveGState()
+                defer { canvas.restoreGState() }
                 try place(item, in: canvas)
             }
         }
@@ -311,7 +372,7 @@ struct Layer {
     }
     /// Arriving in, or leaving, the frame over a number of frames.
     struct Passage {
-        enum Kind { case dissolve, slide(Edge) }
+        enum Kind { case dissolve, slide(Edge), bounce(Edge), circle, wipe(Edge), zoom }
         var kind: Kind
         var frames: Int
     }
@@ -349,6 +410,22 @@ struct Layer {
                 result.opacity *= progress
                 result.adds = true
             case .slide(let edge): result.shift(towards: edge, by: 1 - Layer.eased(progress), of: frame, arriving: true)
+            // The rest lie on top of the old clip, so they bring their own black for any bars.
+            case .bounce(let edge):
+                result.card = .init(area: CGRect(origin: .zero, size: frame))
+                result.shift(towards: edge, by: Layer.bounced(progress), of: frame, arriving: true)
+            case .circle:
+                let radius = Layer.eased(progress) * (hypot(frame.width, frame.height) / 2 + 2)
+                result.card = .init(area: CGRect(x: frame.width / 2 - radius, y: frame.height / 2 - radius, width: radius * 2, height: radius * 2), isRound: true)
+            case .wipe(let edge):
+                let width = (frame.width * Layer.eased(progress)).rounded()
+                result.card = .init(area: CGRect(x: edge == .left ? 0 : frame.width - width, y: 0, width: width, height: frame.height))
+            case .zoom:
+                // Blends in while the old clip is at its fastest, then slows down into place. The frame is always full.
+                let left = 1 - min(1, max(0, (progress - 0.35) / 0.65))
+                result.card = .init(area: CGRect(origin: .zero, size: frame))
+                result.scale(by: 1 + left * left * left, about: CGPoint(x: frame.width / 2, y: frame.height / 2))
+                result.opacity *= Layer.eased(min(1, max(0, (progress - 0.35) / 0.25)))
             }
         }
         if let exit, now >= clip.end - exit.frames {
@@ -356,12 +433,32 @@ struct Layer {
             switch exit.kind {
             case .dissolve: result.opacity *= 1 - progress
             case .slide(let edge): result.shift(towards: edge, by: Layer.eased(progress), of: frame, arriving: false)
+            case .bounce, .circle, .wipe: break
+            case .zoom:
+                let share = min(1, progress / 0.6)      // covered by the new clip from then on
+                result.scale(by: 1 + 2 * share * share, about: CGPoint(x: frame.width / 2, y: frame.height / 2))
             }
         }
         return result.opacity > 0 ? result : nil
     }
 
     static func eased(_ x: Double) -> Double { x * x * (3 - 2 * x) }
+
+    /// How far from its resting place a dropped thing is, from 1 to 0: a fall, then three bounces, each lower and shorter.
+    static func bounced(_ x: Double) -> Double {
+        let heights = [0.22, 0.06, 0.015]
+        // A bounce to a height takes twice as long as falling from it, and falling time grows with the square root.
+        let whole = 1 + heights.reduce(0) { $0 + 2 * $1.squareRoot() }
+        var time = min(max(x, 0), 1) * whole
+        if time < 1 { return 1 - time * time }
+        time -= 1
+        for height in heights {
+            let half = height.squareRoot()
+            if time < 2 * half { return max(0, height - (time - half) * (time - half)) }
+            time -= 2 * half
+        }
+        return 0
+    }
 
     /// Fits the chosen part of the picture inside the frame, or inside its corner box. Moving pictures fill it instead.
     func placed(_ upright: Drawing, in frame: CGSize, at now: Int) -> Drawing {
