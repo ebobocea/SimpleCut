@@ -46,3 +46,7 @@ zsh build-simplecut.zsh
 ```
 
 `build-simplecut.zsh` is one file that contains all the source code. After changing anything in `Sources`, run `zsh package.zsh` to make it again.
+
+## Licence
+
+SimpleCut and its tutorial are under the [MIT licence](LICENSE): you may use, change and share them, as long as you keep the copyright notice. The one exception is the narration in the tutorial (the four Voice files, and the speech in the showcase film). It was made with a voice built into macOS, so Apple's terms apply to it.
