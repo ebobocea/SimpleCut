@@ -403,13 +403,22 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(showsEffects, forKey: "showsEffects") }
     }
     /// Selected timeline clips, in the order they were clicked.
-    @Published private(set) var selected: [UUID] = []
+    @Published private(set) var selected: [UUID] = [] {
+        didSet { if selected != oldValue, let used = usedItem { infoItem = used } }
+    }
     /// The clip clicked last. Setting it selects that clip alone.
     var selection: UUID? {
         get { selected.last }
         set { selected = newValue.map { [$0] } ?? [] }
     }
     @Published var librarySelection: Set<UUID> = []
+    var libraryAnchor: UUID?      // where a ⇧-click starts from
+    @Published var libraryFilter = LibraryFilter.all      // not remembered, so that no file seems to be gone at the next launch
+    @Published var libraryLayout = LibraryLayout(rawValue: UserDefaults.standard.string(forKey: "libraryLayout") ?? "") ?? .list {
+        didSet { UserDefaults.standard.set(libraryLayout.rawValue, forKey: "libraryLayout") }
+    }
+    /// The file the Info tab describes.
+    @Published var infoItem: MediaItem?
     @Published var pixelsPerFrame = 4.0
     /// How tall the tracks are; 1 fits them all into the space.
     @Published var rowScale = min(max(UserDefaults.standard.object(forKey: "rowScale") as? Double ?? 1, Zoom.lowest), Zoom.tallest) {
@@ -871,6 +880,8 @@ final class AppModel: ObservableObject {
             } catch { problems.append(error.localizedDescription) }
         }
         saveLibrary()
+        // New files must not arrive out of sight.
+        if !items.allSatisfy(libraryFilter.shows) { libraryFilter = .all }
         if !problems.isEmpty { errorMessage = problems.joined(separator: "\n") }
         return items
     }
@@ -878,6 +889,7 @@ final class AppModel: ObservableObject {
     func removeFromLibrary(_ ids: Set<UUID>) {
         library.removeAll { ids.contains($0.id) }
         librarySelection.subtract(ids)
+        if let shown = infoItem, ids.contains(shown.id) { infoItem = usedItem }
         saveLibrary()
     }
 
@@ -896,6 +908,7 @@ final class AppModel: ObservableObject {
                 found.id = item.id
                 if let i = library.firstIndex(where: { $0.id == item.id }) { library[i] = found; saveLibrary() }
                 history.updateMedia(found)
+                if infoItem?.id == found.id { infoItem = found }
                 if project.mediaItem(item.id) != nil { edit { $0.remember(found) } }
             } catch { errorMessage = error.localizedDescription }
         }
@@ -2135,7 +2148,7 @@ SIMPLECUT_END
 cat > "$WORK/src/EffectsPanel.swift" <<'SIMPLECUT_END'
 import SwiftUI
 
-enum PanelTab: String { case transitions, effects, adjust }
+enum PanelTab: String { case transitions, effects, adjust, info }
 
 struct EffectsPanel: View {
     @ObservedObject var model: AppModel
@@ -2147,6 +2160,7 @@ struct EffectsPanel: View {
                     Text("Transitions").tag(PanelTab.transitions)
                     Text("Effects").tag(PanelTab.effects)
                     Text("Adjust").tag(PanelTab.adjust)
+                    Text("Info").tag(PanelTab.info)
                 }
                 .pickerStyle(.segmented).labelsHidden()
                 Button { model.showsEffects = false } label: { Image(systemName: "xmark") }
@@ -2159,12 +2173,13 @@ struct EffectsPanel: View {
                     case .transitions: transitions
                     case .effects: effects
                     case .adjust: AdjustPanel(model: model)
+                    case .info: InfoPanel(model: model)
                     }
                 }
                 .padding(.horizontal, 12).padding(.bottom, 12)
             }
             // Kept in sight below the tiles, so nothing about the selected clip needs scrolling to find.
-            if model.panelTab == .adjust {} else if let clip = model.selectedClip {
+            if model.panelTab == .adjust || model.panelTab == .info {} else if let clip = model.selectedClip {
                 Divider()
                 VStack(alignment: .leading, spacing: 10) { settings(clip) }.padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -3427,6 +3442,234 @@ private final class Once: @unchecked Sendable {
     func run() { lock.withLock { let next = work; work = nil; return next }?() }
 }
 SIMPLECUT_END
+cat > "$WORK/src/Library.swift" <<'SIMPLECUT_END'
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum LibraryFilter: String, CaseIterable, Identifiable {
+    case all, video, audio, picture
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .all: return "All"
+        case .video: return "Video"
+        case .audio: return "Audio"
+        case .picture: return "Images"
+        }
+    }
+    func shows(_ item: MediaItem) -> Bool { self == .all || item.kind.rawValue == rawValue }
+}
+
+enum LibraryLayout: String { case icons, list }
+
+enum LibrarySelection {
+    /// What a click selects: the file alone, with ⌘ one more or one less, with ⇧ everything from the last click to here.
+    static func after(clicking id: UUID, in shown: [UUID], selected: Set<UUID>, anchor: UUID?, command: Bool, shift: Bool) -> Set<UUID> {
+        if shift, let anchor, let from = shown.firstIndex(of: anchor), let to = shown.firstIndex(of: id) {
+            let range = Set(shown[min(from, to)...max(from, to)])
+            return command ? selected.union(range) : range
+        }
+        if command { return selected.symmetricDifference([id]) }
+        return [id]
+    }
+}
+
+extension AppModel {
+    var shownLibrary: [MediaItem] { library.filter(libraryFilter.shows) }
+
+    func clickLibrary(_ item: MediaItem) {
+        let keys = NSEvent.modifierFlags
+        librarySelection = LibrarySelection.after(clicking: item.id, in: shownLibrary.map(\.id), selected: librarySelection, anchor: libraryAnchor,
+                                                  command: keys.contains(.command), shift: keys.contains(.shift))
+        if !keys.contains(.shift) || libraryAnchor == nil { libraryAnchor = item.id }
+        infoItem = librarySelection.contains(item.id) ? item : library.last { librarySelection.contains($0.id) }
+    }
+
+    /// Files out of sight are not left selected, or Add to Timeline would add them by surprise.
+    func filterLibrary(_ filter: LibraryFilter) {
+        libraryFilter = filter
+        librarySelection.formIntersection(shownLibrary.map(\.id))
+    }
+
+    /// The file behind the clip selected on the timeline.
+    var usedItem: MediaItem? { selectedClip.flatMap { project.mediaItem($0.mediaID) } }
+}
+
+extension Project {
+    /// How often a file is used on the timeline. The library and the project may each have their own entry for it.
+    func uses(of item: MediaItem) -> Int {
+        let ids = Set(media.filter { $0.id == item.id || $0.path == item.path }.map(\.id))
+        return trackIDs.flatMap { clips(on: $0) }.filter { $0.mediaID.map(ids.contains) ?? false }.count
+    }
+}
+
+struct LibraryView: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        let shown = model.shownLibrary
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Library").font(.headline)
+                if model.isImporting { ProgressView().controlSize(.small) }
+                Spacer(minLength: 0)
+                Picker("View", selection: $model.libraryLayout) {
+                    Image(systemName: "square.grid.2x2").accessibilityLabel("Icons").tag(LibraryLayout.icons)
+                    Image(systemName: "list.bullet").accessibilityLabel("List").tag(LibraryLayout.list)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize().help("Show files as icons or as a list")
+                Button("Import…") { model.chooseFiles() }
+            }
+            .padding(.horizontal, 8).padding(.top, 8)
+            Picker("Show", selection: Binding(get: { model.libraryFilter }, set: { model.filterLibrary($0) })) {
+                ForEach(LibraryFilter.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden().padding(8)
+            ZStack {
+                ScrollView {
+                    Group {
+                        if model.libraryLayout == .icons {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 6)], spacing: 6) {
+                                ForEach(shown) { cell($0) }
+                            }
+                        } else {
+                            LazyVStack(spacing: 2) { ForEach(shown) { cell($0) } }
+                        }
+                    }
+                    .padding(6)
+                }
+                .background(Color.black.opacity(0.001).onTapGesture { model.librarySelection = [] })
+                if shown.isEmpty {
+                    Text(model.library.isEmpty ? "Drag video, music and pictures here,\nor click Import." : "No \(model.libraryFilter.label.lowercased()) in the library.")
+                        .multilineTextAlignment(.center).foregroundColor(.secondary).allowsHitTesting(false)
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .onDrop(of: [.fileURL], isTargeted: nil, perform: dropped)
+            Button(model.librarySelection.count > 1 ? "Add \(model.librarySelection.count) to Timeline" : "Add to Timeline") {
+                model.addToTimeline(model.library.filter { model.librarySelection.contains($0.id) })
+            }
+            .disabled(model.librarySelection.isEmpty)
+            .padding(8)
+        }
+    }
+
+    // A List would not do: on macOS its rows cannot be both clicked and dragged.
+    private func cell(_ item: MediaItem) -> some View {
+        let used = model.usedItem
+        return LibraryCell(item: item, layout: model.libraryLayout, isMissing: item.isMissing, isSelected: model.librarySelection.contains(item.id),
+                           isUsed: used.map { $0.id == item.id || $0.path == item.path } ?? false)
+            .contentShape(Rectangle())
+            .onTapGesture { model.clickLibrary(item) }
+            .onDrag { dragged(item) }
+            .contextMenu {
+                Button("Add to Timeline") { model.addToTimeline(chosen(item)) }
+                Button("Show Info") { model.showInfo(item) }
+                if item.isMissing { Button("Find File…") { model.locate(item) } }
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+                Divider()
+                Button("Remove from Library") { model.removeFromLibrary(Set(chosen(item).map(\.id))) }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(model.librarySelection.contains(item.id) ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction { model.clickLibrary(item) }
+    }
+
+    /// The whole selection if the item belongs to it, otherwise just the item.
+    private func chosen(_ item: MediaItem) -> [MediaItem] {
+        model.librarySelection.contains(item.id) ? model.library.filter { model.librarySelection.contains($0.id) } : [item]
+    }
+
+    private func dragged(_ item: MediaItem) -> NSItemProvider {
+        let ids = chosen(item).map(\.id.uuidString).joined(separator: ",")
+        return NSItemProvider(object: (TimelineNSView.dragPrefix + ids) as NSString)
+    }
+
+    private func dropped(_ providers: [NSItemProvider]) -> Bool {
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in providers {
+                let url: URL? = await withCheckedContinuation { done in
+                    _ = provider.loadObject(ofClass: URL.self) { url, _ in done.resume(returning: url) }
+                }
+                if let url { urls.append(url) }
+            }
+            await model.importFiles(urls)
+        }
+        return true
+    }
+}
+
+struct LibraryCell: View {
+    let item: MediaItem
+    let layout: LibraryLayout
+    let isMissing: Bool
+    let isSelected: Bool
+    let isUsed: Bool              // by the clip selected on the timeline
+    @ObservedObject private var facts = MediaFacts.shared
+
+    var body: some View {
+        Group {
+            if layout == .icons {
+                VStack(spacing: 4) {
+                    MediaPoster(item: item, isMissing: isMissing).aspectRatio(16 / 9, contentMode: .fit)
+                        .overlay(alignment: .bottomTrailing) {
+                            if item.kind != .picture, !isMissing {
+                                Text(MediaDetails.length(item.duration)).font(.caption2).monospacedDigit().foregroundColor(.white)
+                                    .padding(.horizontal, 4).padding(.vertical, 1).background(Color.black.opacity(0.65)).cornerRadius(3).padding(3)
+                            }
+                        }
+                    Text(item.name).font(.caption).lineLimit(1).truncationMode(.middle)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    MediaPoster(item: item, isMissing: isMissing).frame(width: 56, height: 32)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.name).lineLimit(1).truncationMode(.middle)
+                        Text(isMissing ? "File missing" : MediaDetails.summary(item, facts.known[item.path])).font(.caption)
+                            .foregroundColor(isSelected ? .white.opacity(0.85) : .secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .foregroundColor(isSelected ? .white : .primary)
+        .padding(5)
+        .background(RoundedRectangle(cornerRadius: 6).fill(isSelected ? Color.accentColor : .clear))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(isUsed && !isSelected ? Color.accentColor : .clear, lineWidth: 2))
+        .help(isUsed ? item.path + "\nUsed by the selected clip" : item.path)
+        .task(id: item.path) { facts.want(item) }
+    }
+}
+
+struct MediaPoster: View {
+    let item: MediaItem
+    let isMissing: Bool
+    @ObservedObject private var thumbnails = ThumbnailStore.shared
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.35)
+            if let poster = thumbnails.isOn && !isMissing ? thumbnails.posters[item.path] : nil {
+                Color.black
+                Image(decorative: poster, scale: 1).resizable().aspectRatio(contentMode: .fit)
+            } else {
+                Image(systemName: isMissing ? "exclamationmark.triangle" : icon).foregroundColor(isMissing ? .red : .secondary)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 3))
+        // Tied to the file: the same view may be given another one, and is then not announced as new.
+        .task(id: "\(thumbnails.isOn) \(item.path)") { thumbnails.requestPoster(item) }
+    }
+    private var icon: String {
+        switch item.kind {
+        case .video: return "film"
+        case .audio: return "music.note"
+        case .picture: return "photo"
+        }
+    }
+}
+SIMPLECUT_END
 cat > "$WORK/src/Main.swift" <<'SIMPLECUT_END'
 import AppKit
 import SwiftUI
@@ -3621,6 +3864,235 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         AppModel.shared.autosaveNow()
         ThumbnailStore.shared.quit()
+    }
+}
+SIMPLECUT_END
+cat > "$WORK/src/MediaInfo.swift" <<'SIMPLECUT_END'
+import AVFoundation
+import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// What the Info tab shows about a file. Only read, never saved.
+struct MediaDetails: Equatable, Sendable {
+    var size = CGSize.zero        // the right way up
+    var fps = 0.0
+    var video: String?            // names of the formats
+    var audio: String?
+    var channels = 0
+    var sampleRate = 0.0
+    var isHDR = false
+    var isTurned = false
+    var bytes: Int64 = 0
+    var type: String?
+    var created: Date?
+    var modified: Date?
+
+    static func read(_ url: URL, kind: MediaKind) async -> MediaDetails? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .localizedTypeDescriptionKey, .creationDateKey, .contentModificationDateKey]) else { return nil }
+        var found = MediaDetails()
+        found.bytes = Int64(values.fileSize ?? 0)
+        found.type = values.localizedTypeDescription
+        found.created = values.creationDate
+        found.modified = values.contentModificationDate
+        if kind == .picture {
+            // Reads the label of the file, not the picture itself.
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let facts = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = facts[kCGImagePropertyPixelWidth] as? Int, let height = facts[kCGImagePropertyPixelHeight] as? Int else { return found }
+            found.isTurned = (facts[kCGImagePropertyOrientation] as? Int ?? 1) >= 5
+            found.size = found.isTurned ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+            return found
+        }
+        guard let info = try? await SourceCache.shared.info(url) else { return found }
+        if let track = info.video {
+            let area = CGRect(origin: .zero, size: info.size).applying(info.transform)
+            found.size = CGSize(width: area.width.rounded(), height: area.height.rounded())
+            found.isTurned = abs(info.transform.b) > 0.5
+            found.fps = info.fps
+            if let format = try? await track.load(.formatDescriptions).first { found.video = name(CMFormatDescriptionGetMediaSubType(format)) }
+            let transfer = try? await SourceInfo.label(track).transfer
+            found.isHDR = transfer == AVVideoTransferFunction_SMPTE_ST_2084_PQ || transfer == AVVideoTransferFunction_ITU_R_2100_HLG
+        }
+        if let track = info.audio, let format = try? await track.load(.formatDescriptions).first {
+            found.audio = name(CMFormatDescriptionGetMediaSubType(format))
+            if let sound = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee {
+                found.channels = Int(sound.mChannelsPerFrame)
+                found.sampleRate = sound.mSampleRate
+            }
+        }
+        return found
+    }
+
+    // MARK: In words
+
+    static func name(_ code: FourCharCode) -> String {
+        let letters = [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: code >> UInt32($0)) }
+        let text = String(decoding: letters, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\0 "))
+        switch text {
+        case "avc1", "avc3": return "H.264"
+        case "hvc1", "hev1", "dvh1", "dvhe": return "HEVC"
+        case "apch", "apcn", "apcs", "apco", "ap4h", "ap4x", "aprn", "aprh": return "ProRes"
+        case "mp4v": return "MPEG-4"
+        case "jpeg", "mjpg": return "Motion JPEG"
+        case "av01": return "AV1"
+        case "vp09": return "VP9"
+        case "aac", "aach", "aacp": return "AAC"
+        case ".mp3": return "MP3"
+        case "lpcm", "sowt", "twos", "in24": return "Uncompressed"
+        case "alac": return "Apple Lossless"
+        case "ac-3", "ec-3": return "Dolby Digital"
+        case "flac", "fLaC": return "FLAC"
+        case "opus", "Opus": return "Opus"
+        default: return letters.allSatisfy { $0 == 0 || (32..<127).contains($0) } && !text.isEmpty ? text : "Unknown"
+        }
+    }
+
+    static func length(_ seconds: Double) -> String {
+        let whole = max(0, Int(seconds.rounded()))
+        return whole >= 3600 ? String(format: "%d:%02d:%02d", whole / 3600, whole / 60 % 60, whole % 60) : String(format: "%d:%02d", whole / 60, whole % 60)
+    }
+    static func pixels(_ size: CGSize) -> String { "\(Int(size.width)) × \(Int(size.height))" }
+    /// 4K and the like, judged by the shorter side so that portrait videos count too.
+    static func common(_ size: CGSize) -> String? {
+        switch Int(min(size.width, size.height)) {
+        case 2160: return "4K"
+        case 1440: return "1440p"
+        case 1080: return "1080p"
+        case 720: return "720p"
+        default: return nil
+        }
+    }
+    static func rate(_ fps: Double) -> String {
+        let text = abs(fps - fps.rounded()) < 0.005 ? String(Int(fps.rounded())) : String(format: "%.2f", fps)
+        return text + " fps"
+    }
+    static func channels(_ count: Int) -> String { count == 1 ? "Mono" : count == 2 ? "Stereo" : "\(count) channels" }
+
+    /// The most useful facts on one line, for the list. Says what is known until the file has been read.
+    static func summary(_ item: MediaItem, _ details: MediaDetails?) -> String {
+        var parts: [String] = item.kind == .picture ? [] : [length(item.duration)]
+        if let details {
+            if item.kind == .video {
+                if details.size != .zero { parts.append(common(details.size) ?? pixels(details.size)) }
+                if details.fps > 0 { parts.append(rate(details.fps)) }
+                if details.audio == nil { parts.append("no sound") }
+            }
+            if item.kind == .audio, details.channels > 0 { parts.append(channels(details.channels)) }
+            if item.kind == .audio, let format = details.audio { parts.append(format) }
+            if item.kind == .picture, details.size != .zero { parts.append(pixels(details.size)) }
+            if item.kind == .picture, details.bytes > 0 { parts.append(Collector.sizeText(details.bytes)) }
+        }
+        return parts.isEmpty ? "Picture" : parts.joined(separator: " · ")
+    }
+}
+
+/// Reads files one at a time, when they come into view.
+@MainActor
+final class MediaFacts: ObservableObject {
+    static let shared = MediaFacts()
+    @Published private(set) var known: [String: MediaDetails] = [:]
+    private var waiting: [MediaItem] = []
+    private var worker: Task<Void, Never>?
+
+    func want(_ item: MediaItem) {
+        guard known[item.path] == nil, !waiting.contains(where: { $0.path == item.path }), !item.isMissing else { return }
+        waiting.append(item)
+        guard worker == nil else { return }
+        worker = Task(priority: .utility) {
+            while let next = waiting.first {
+                let found = await MediaDetails.read(next.url, kind: next.kind)
+                waiting.removeAll { $0.path == next.path }
+                if let found { known[next.path] = found }
+            }
+            worker = nil
+        }
+    }
+}
+
+extension AppModel {
+    func showInfo(_ item: MediaItem) {
+        librarySelection = [item.id]
+        libraryAnchor = item.id
+        infoItem = item
+        panelTab = .info
+        showsEffects = true
+    }
+}
+
+/// Everything about the file clicked last, in the library or on the timeline.
+struct InfoPanel: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject private var facts = MediaFacts.shared
+
+    var body: some View {
+        if let item = model.infoItem {
+            let isMissing = item.isMissing, details = facts.known[item.path]
+            VStack(alignment: .leading, spacing: 14) {
+                if item.kind != .audio { MediaPoster(item: item, isMissing: isMissing).frame(maxWidth: .infinity).frame(height: 150) }
+                Text(item.name).font(.headline).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                if isMissing {
+                    Text("This file is missing. It may have been moved, renamed or deleted.").foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+                    Button("Find File…") { model.locate(item) }
+                } else if let details { facts(item, details) } else { ProgressView().controlSize(.small) }
+            }
+            .task(id: item.path) { facts.want(item) }
+        } else {
+            Text("Click a file in the library, or a clip on the timeline, to see details about its file.")
+                .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private func facts(_ item: MediaItem, _ details: MediaDetails) -> some View {
+        if item.kind != .audio {
+            section(item.kind == .video ? "Video" : "Image") {
+                if item.kind == .video { row("Length", MediaDetails.length(item.duration)) }
+                if details.size != .zero {
+                    row("Size", MediaDetails.pixels(details.size) + (MediaDetails.common(details.size).map { item.kind == .video ? " (\($0))" : "" } ?? ""))
+                }
+                if details.fps > 0 { row("Frame rate", MediaDetails.rate(details.fps)) }
+                if let format = details.video { row("Format", format) }
+                if item.kind == .video { row("Colour", details.isHDR ? "HDR" : "Standard") }
+                if details.isTurned { row("Turned", "Yes, SimpleCut shows it upright") }
+            }
+        }
+        if item.kind != .picture {
+            section("Sound") {
+                if item.kind == .audio { row("Length", MediaDetails.length(item.duration)) }
+                if let format = details.audio {
+                    row("Format", format)
+                    if details.channels > 0 { row("Channels", MediaDetails.channels(details.channels)) }
+                    if details.sampleRate > 0 { row("Sample rate", String(format: "%g kHz", details.sampleRate / 1000)) }
+                } else { row("Sound", "None") }
+            }
+        }
+        section("File") {
+            row("Size on disk", Collector.sizeText(details.bytes))
+            if let type = details.type { row("Kind", type) }
+            if let created = details.created { row("Created", created.formatted(date: .abbreviated, time: .shortened)) }
+            if let modified = details.modified { row("Changed", modified.formatted(date: .abbreviated, time: .shortened)) }
+            row("Folder", (item.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
+            let uses = model.project.uses(of: item)
+            row("In this project", uses == 0 ? "Not used" : uses == 1 ? "Used once" : "Used \(uses) times")
+        }
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+    }
+
+    private func section<Content: View>(_ name: String, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(name).font(.subheadline).foregroundColor(.secondary)
+            content()
+            Divider().padding(.top, 5)
+        }
+    }
+
+    private func row(_ name: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(name).foregroundColor(.secondary).frame(width: 92, alignment: .leading)
+            Text(value).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 SIMPLECUT_END
@@ -5374,6 +5846,8 @@ enum SelfTest {
                 try titles(folder)
                 try saving(folder.appendingPathComponent("Support"))
                 choosingFormats()
+                library()
+                try await checkDetails(folder.appendingPathComponent("details"))
             }
             if wants("formats") { try await checkFormats(folder.appendingPathComponent("formats")) }
             let graphics = wants("graphics") ? await GraphicsCheck.runSeparately() : .failed
@@ -6064,6 +6538,52 @@ enum SelfTest {
         check(largeSize == CGSize(width: 3840, height: 2160), "4K size (\(label))", "\(String(describing: largeSize))")
         let before = try await level(largeAsset, from: 2.2, to: 2.8), after = try await level(largeAsset, from: 3.2, to: 3.8)
         check(before < 0.01 && after > 0.1, "Split sound moves on its own (\(label))", "\(before) / \(after)")
+    }
+
+    private static func library() {
+        let ids = (0..<5).map { _ in UUID() }
+        func click(_ i: Int, _ selected: [Int] = [], from anchor: Int? = nil, command: Bool = false, shift: Bool = false) -> Set<Int> {
+            Set(LibrarySelection.after(clicking: ids[i], in: ids, selected: Set(selected.map { ids[$0] }), anchor: anchor.map { ids[$0] }, command: command, shift: shift)
+                .compactMap { ids.firstIndex(of: $0) })
+        }
+        check(click(2) == [2] && click(2, [0, 1]) == [2] && click(2, [2]) == [2], "A click in the library selects that file alone")
+        check(click(2, [0], command: true) == [0, 2] && click(0, [0, 2], command: true) == [2], "⌘-click adds a file or takes it away")
+        check(click(3, [1], from: 1, shift: true) == [1, 2, 3] && click(0, [2], from: 2, shift: true) == [0, 1, 2]
+              && click(4, [0], from: 3, command: true, shift: true) == [0, 3, 4] && click(4, shift: true) == [4], "⇧-click selects everything in between")
+
+        let film = MediaItem(name: "a", path: "/a", kind: .video, duration: 75, fps: 25, hasAudio: true), song = MediaItem(name: "b", path: "/b", kind: .audio, duration: 3725),
+            photo = MediaItem(name: "c", path: "/c", kind: .picture)
+        check(LibraryFilter.allCases.map { filter in [film, song, photo].filter(filter.shows).map(\.name).joined() } == ["abc", "a", "b", "c"], "The library can be filtered")
+        var wide = MediaDetails(), tall = MediaDetails(), sound = MediaDetails(), image = MediaDetails()
+        wide.size = CGSize(width: 3840, height: 2160); wide.fps = 29.97; wide.audio = "AAC"
+        tall.size = CGSize(width: 1080, height: 1920); tall.fps = 30
+        sound.channels = 2; sound.audio = "MP3"
+        image.size = CGSize(width: 4032, height: 3024)
+        let lines = [MediaDetails.summary(film, nil), MediaDetails.summary(film, wide), MediaDetails.summary(film, tall), MediaDetails.summary(song, sound), MediaDetails.summary(photo, image)]
+        check(lines == ["1:15", "1:15 · 4K · 29.97 fps", "1:15 · 1080p · 30 fps · no sound", "1:02:05 · Stereo · MP3", "4032 × 3024"], "The list shows the key facts", "\(lines)")
+
+        var project = Project()
+        [film, song].forEach { project.remember($0) }
+        for _ in 0..<2 { project.insertMain(project.newClip(for: film), at: 0) }
+        let twin = MediaItem(name: "a", path: "/a", kind: .video)      // the same file, entered separately
+        check(project.uses(of: film) == 2 && project.uses(of: twin) == 2 && project.uses(of: song) == 0, "The Info tab counts how often a file is used")
+    }
+
+    private static func checkDetails(_ folder: URL) async throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        try await Filler.writeVideo(to: file("phone.mov"), size: CGSize(width: 1280, height: 720), fps: 30, frames: 15,
+                                    transform: CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 720, ty: 0)) { _ in 90 }
+        try writeTone(file("tone.wav"), seconds: 1)
+        try writePicture(file("tall.png"))
+        let phone = await MediaDetails.read(file("phone.mov"), kind: .video), tone = await MediaDetails.read(file("tone.wav"), kind: .audio),
+            picture = await MediaDetails.read(file("tall.png"), kind: .picture), none = await MediaDetails.read(file("no.mov"), kind: .video)
+        check(phone?.size == CGSize(width: 720, height: 1280) && phone?.isTurned == true && phone?.video == "H.264" && phone?.audio == nil
+              && abs((phone?.fps ?? 0) - 30) < 0.5 && phone?.isHDR == false && (phone?.bytes ?? 0) > 0, "Details of a video filmed upright", "\(String(describing: phone))")
+        check(tone?.channels == 1 && tone?.sampleRate == 44_100 && tone?.audio == "Uncompressed", "Details of a sound", "\(String(describing: tone))")
+        let real = Renderer.shared.picture(file("tall.png"), maxPixels: 5000)?.bitmap
+        check(picture?.size == CGSize(width: real?.width ?? 0, height: real?.height ?? 0) && picture?.type != nil && none == nil, "Details of a picture, and none for a missing file",
+              "\(String(describing: picture))")
     }
 
     private static func choosingFormats() {
@@ -9465,11 +9985,11 @@ struct MainView: View {
             if model.showsStart { StartView(model: model) } else {
                 HSplitView {
                     editor.frame(minWidth: 940)
-                    if model.showsEffects { EffectsPanel(model: model).frame(minWidth: 272, idealWidth: 272, maxWidth: 340) }
+                    if model.showsEffects { EffectsPanel(model: model).frame(minWidth: 312, idealWidth: 312, maxWidth: 380) }
                 }
             }
         }
-        .frame(minWidth: model.showsEffects ? 1214 : 980, minHeight: 640)
+        .frame(minWidth: model.showsEffects ? 1254 : 980, minHeight: 640)
         .navigationTitle(model.showsStart ? "SimpleCut" : model.projectName + (model.hasUnsavedChanges ? " — Edited" : ""))
         .alert("SimpleCut", isPresented: Binding(get: { model.errorMessage != nil },
                                                  set: { if !$0 { model.errorMessage = nil } })) {
@@ -9506,114 +10026,6 @@ struct MainView: View {
             }
             .frame(minHeight: 290, idealHeight: 400)
         }
-    }
-}
-
-// MARK: - Library
-
-struct LibraryView: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Library").font(.headline)
-                if model.isImporting { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Import…") { model.chooseFiles() }
-            }
-            .padding(8)
-            ZStack {
-                List(selection: $model.librarySelection) {
-                    ForEach(model.library) { item in
-                        LibraryRow(item: item, isMissing: item.isMissing)
-                            .tag(item.id)
-                            .onDrag { dragged(item) }
-                            .contextMenu {
-                                Button("Add to Timeline") { model.addToTimeline(chosen(item)) }
-                                if item.isMissing { Button("Find File…") { model.locate(item) } }
-                                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
-                                Divider()
-                                Button("Remove from Library") { model.removeFromLibrary(Set(chosen(item).map(\.id))) }
-                            }
-                    }
-                }
-                if model.library.isEmpty {
-                    Text("Drag video, music and pictures here,\nor click Import.")
-                        .multilineTextAlignment(.center).foregroundColor(.secondary).allowsHitTesting(false)
-                }
-            }
-            .onDrop(of: [.fileURL], isTargeted: nil, perform: dropped)
-            Button("Add to Timeline") {
-                model.addToTimeline(model.library.filter { model.librarySelection.contains($0.id) })
-            }
-            .disabled(model.librarySelection.isEmpty)
-            .padding(8)
-        }
-    }
-
-    /// The whole selection if the item belongs to it, otherwise just the item.
-    private func chosen(_ item: MediaItem) -> [MediaItem] {
-        model.librarySelection.contains(item.id) ? model.library.filter { model.librarySelection.contains($0.id) } : [item]
-    }
-
-    private func dragged(_ item: MediaItem) -> NSItemProvider {
-        let ids = chosen(item).map(\.id.uuidString).joined(separator: ",")
-        return NSItemProvider(object: (TimelineNSView.dragPrefix + ids) as NSString)
-    }
-
-    private func dropped(_ providers: [NSItemProvider]) -> Bool {
-        Task { @MainActor in
-            var urls: [URL] = []
-            for provider in providers {
-                let url: URL? = await withCheckedContinuation { done in
-                    _ = provider.loadObject(ofClass: URL.self) { url, _ in done.resume(returning: url) }
-                }
-                if let url { urls.append(url) }
-            }
-            await model.importFiles(urls)
-        }
-        return true
-    }
-}
-
-struct LibraryRow: View {
-    let item: MediaItem
-    let isMissing: Bool
-    @ObservedObject private var thumbnails = ThumbnailStore.shared
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ZStack {
-                if let poster = thumbnails.isOn && !isMissing ? thumbnails.posters[item.path] : nil {
-                    Color.black
-                    Image(decorative: poster, scale: 1).resizable().aspectRatio(contentMode: .fit)
-                } else {
-                    Image(systemName: isMissing ? "exclamationmark.triangle" : icon).foregroundColor(isMissing ? .red : .secondary)
-                }
-            }
-            .frame(width: 56, height: 32).clipShape(RoundedRectangle(cornerRadius: 3))
-            .onAppear { thumbnails.requestPoster(item) }
-            .onChange(of: thumbnails.isOn) { _ in thumbnails.requestPoster(item) }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.name).lineLimit(1).truncationMode(.middle)
-                Text(detail).font(.caption).foregroundColor(.secondary)
-            }
-        }
-        .help(item.path)
-    }
-    private var icon: String {
-        switch item.kind {
-        case .video: return "film"
-        case .audio: return "music.note"
-        case .picture: return "photo"
-        }
-    }
-    private var detail: String {
-        if isMissing { return "File missing" }
-        if item.kind == .picture { return "Picture" }
-        let seconds = Int(item.duration.rounded())
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 }
 
@@ -10496,8 +10908,8 @@ cat > "$NEW/Contents/Info.plist" <<'SIMPLECUT_END'
   <key>CFBundleExecutable</key><string>SimpleCut</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.2</string>
-  <key>CFBundleVersion</key><string>19</string>
+  <key>CFBundleShortVersionString</key><string>1.3</string>
+  <key>CFBundleVersion</key><string>20</string>
   <key>CFBundleDevelopmentRegion</key><string>en-GB</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>

@@ -59,6 +59,7 @@ The same app works on Apple silicon and Intel Macs. It doesn't need Rosetta.
 
 ## What it does
 
+- A library with icon and list views, filters for video, audio and images, and details about every file
 - Trim, cut, move and copy clips on a timeline, with undo, autosave and backups
 - Transitions: dissolves, slides, bounces, wipes, circles and zooms, plus fades
 - Titles, picture in picture and green screen

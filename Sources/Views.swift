@@ -49,11 +49,11 @@ struct MainView: View {
             if model.showsStart { StartView(model: model) } else {
                 HSplitView {
                     editor.frame(minWidth: 940)
-                    if model.showsEffects { EffectsPanel(model: model).frame(minWidth: 272, idealWidth: 272, maxWidth: 340) }
+                    if model.showsEffects { EffectsPanel(model: model).frame(minWidth: 312, idealWidth: 312, maxWidth: 380) }
                 }
             }
         }
-        .frame(minWidth: model.showsEffects ? 1214 : 980, minHeight: 640)
+        .frame(minWidth: model.showsEffects ? 1254 : 980, minHeight: 640)
         .navigationTitle(model.showsStart ? "SimpleCut" : model.projectName + (model.hasUnsavedChanges ? " — Edited" : ""))
         .alert("SimpleCut", isPresented: Binding(get: { model.errorMessage != nil },
                                                  set: { if !$0 { model.errorMessage = nil } })) {
@@ -90,114 +90,6 @@ struct MainView: View {
             }
             .frame(minHeight: 290, idealHeight: 400)
         }
-    }
-}
-
-// MARK: - Library
-
-struct LibraryView: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Library").font(.headline)
-                if model.isImporting { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Import…") { model.chooseFiles() }
-            }
-            .padding(8)
-            ZStack {
-                List(selection: $model.librarySelection) {
-                    ForEach(model.library) { item in
-                        LibraryRow(item: item, isMissing: item.isMissing)
-                            .tag(item.id)
-                            .onDrag { dragged(item) }
-                            .contextMenu {
-                                Button("Add to Timeline") { model.addToTimeline(chosen(item)) }
-                                if item.isMissing { Button("Find File…") { model.locate(item) } }
-                                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
-                                Divider()
-                                Button("Remove from Library") { model.removeFromLibrary(Set(chosen(item).map(\.id))) }
-                            }
-                    }
-                }
-                if model.library.isEmpty {
-                    Text("Drag video, music and pictures here,\nor click Import.")
-                        .multilineTextAlignment(.center).foregroundColor(.secondary).allowsHitTesting(false)
-                }
-            }
-            .onDrop(of: [.fileURL], isTargeted: nil, perform: dropped)
-            Button("Add to Timeline") {
-                model.addToTimeline(model.library.filter { model.librarySelection.contains($0.id) })
-            }
-            .disabled(model.librarySelection.isEmpty)
-            .padding(8)
-        }
-    }
-
-    /// The whole selection if the item belongs to it, otherwise just the item.
-    private func chosen(_ item: MediaItem) -> [MediaItem] {
-        model.librarySelection.contains(item.id) ? model.library.filter { model.librarySelection.contains($0.id) } : [item]
-    }
-
-    private func dragged(_ item: MediaItem) -> NSItemProvider {
-        let ids = chosen(item).map(\.id.uuidString).joined(separator: ",")
-        return NSItemProvider(object: (TimelineNSView.dragPrefix + ids) as NSString)
-    }
-
-    private func dropped(_ providers: [NSItemProvider]) -> Bool {
-        Task { @MainActor in
-            var urls: [URL] = []
-            for provider in providers {
-                let url: URL? = await withCheckedContinuation { done in
-                    _ = provider.loadObject(ofClass: URL.self) { url, _ in done.resume(returning: url) }
-                }
-                if let url { urls.append(url) }
-            }
-            await model.importFiles(urls)
-        }
-        return true
-    }
-}
-
-struct LibraryRow: View {
-    let item: MediaItem
-    let isMissing: Bool
-    @ObservedObject private var thumbnails = ThumbnailStore.shared
-
-    var body: some View {
-        HStack(spacing: 8) {
-            ZStack {
-                if let poster = thumbnails.isOn && !isMissing ? thumbnails.posters[item.path] : nil {
-                    Color.black
-                    Image(decorative: poster, scale: 1).resizable().aspectRatio(contentMode: .fit)
-                } else {
-                    Image(systemName: isMissing ? "exclamationmark.triangle" : icon).foregroundColor(isMissing ? .red : .secondary)
-                }
-            }
-            .frame(width: 56, height: 32).clipShape(RoundedRectangle(cornerRadius: 3))
-            .onAppear { thumbnails.requestPoster(item) }
-            .onChange(of: thumbnails.isOn) { _ in thumbnails.requestPoster(item) }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.name).lineLimit(1).truncationMode(.middle)
-                Text(detail).font(.caption).foregroundColor(.secondary)
-            }
-        }
-        .help(item.path)
-    }
-    private var icon: String {
-        switch item.kind {
-        case .video: return "film"
-        case .audio: return "music.note"
-        case .picture: return "photo"
-        }
-    }
-    private var detail: String {
-        if isMissing { return "File missing" }
-        if item.kind == .picture { return "Picture" }
-        let seconds = Int(item.duration.rounded())
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 }
 

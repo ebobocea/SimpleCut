@@ -35,6 +35,8 @@ enum SelfTest {
                 try titles(folder)
                 try saving(folder.appendingPathComponent("Support"))
                 choosingFormats()
+                library()
+                try await checkDetails(folder.appendingPathComponent("details"))
             }
             if wants("formats") { try await checkFormats(folder.appendingPathComponent("formats")) }
             let graphics = wants("graphics") ? await GraphicsCheck.runSeparately() : .failed
@@ -725,6 +727,52 @@ enum SelfTest {
         check(largeSize == CGSize(width: 3840, height: 2160), "4K size (\(label))", "\(String(describing: largeSize))")
         let before = try await level(largeAsset, from: 2.2, to: 2.8), after = try await level(largeAsset, from: 3.2, to: 3.8)
         check(before < 0.01 && after > 0.1, "Split sound moves on its own (\(label))", "\(before) / \(after)")
+    }
+
+    private static func library() {
+        let ids = (0..<5).map { _ in UUID() }
+        func click(_ i: Int, _ selected: [Int] = [], from anchor: Int? = nil, command: Bool = false, shift: Bool = false) -> Set<Int> {
+            Set(LibrarySelection.after(clicking: ids[i], in: ids, selected: Set(selected.map { ids[$0] }), anchor: anchor.map { ids[$0] }, command: command, shift: shift)
+                .compactMap { ids.firstIndex(of: $0) })
+        }
+        check(click(2) == [2] && click(2, [0, 1]) == [2] && click(2, [2]) == [2], "A click in the library selects that file alone")
+        check(click(2, [0], command: true) == [0, 2] && click(0, [0, 2], command: true) == [2], "⌘-click adds a file or takes it away")
+        check(click(3, [1], from: 1, shift: true) == [1, 2, 3] && click(0, [2], from: 2, shift: true) == [0, 1, 2]
+              && click(4, [0], from: 3, command: true, shift: true) == [0, 3, 4] && click(4, shift: true) == [4], "⇧-click selects everything in between")
+
+        let film = MediaItem(name: "a", path: "/a", kind: .video, duration: 75, fps: 25, hasAudio: true), song = MediaItem(name: "b", path: "/b", kind: .audio, duration: 3725),
+            photo = MediaItem(name: "c", path: "/c", kind: .picture)
+        check(LibraryFilter.allCases.map { filter in [film, song, photo].filter(filter.shows).map(\.name).joined() } == ["abc", "a", "b", "c"], "The library can be filtered")
+        var wide = MediaDetails(), tall = MediaDetails(), sound = MediaDetails(), image = MediaDetails()
+        wide.size = CGSize(width: 3840, height: 2160); wide.fps = 29.97; wide.audio = "AAC"
+        tall.size = CGSize(width: 1080, height: 1920); tall.fps = 30
+        sound.channels = 2; sound.audio = "MP3"
+        image.size = CGSize(width: 4032, height: 3024)
+        let lines = [MediaDetails.summary(film, nil), MediaDetails.summary(film, wide), MediaDetails.summary(film, tall), MediaDetails.summary(song, sound), MediaDetails.summary(photo, image)]
+        check(lines == ["1:15", "1:15 · 4K · 29.97 fps", "1:15 · 1080p · 30 fps · no sound", "1:02:05 · Stereo · MP3", "4032 × 3024"], "The list shows the key facts", "\(lines)")
+
+        var project = Project()
+        [film, song].forEach { project.remember($0) }
+        for _ in 0..<2 { project.insertMain(project.newClip(for: film), at: 0) }
+        let twin = MediaItem(name: "a", path: "/a", kind: .video)      // the same file, entered separately
+        check(project.uses(of: film) == 2 && project.uses(of: twin) == 2 && project.uses(of: song) == 0, "The Info tab counts how often a file is used")
+    }
+
+    private static func checkDetails(_ folder: URL) async throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        try await Filler.writeVideo(to: file("phone.mov"), size: CGSize(width: 1280, height: 720), fps: 30, frames: 15,
+                                    transform: CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 720, ty: 0)) { _ in 90 }
+        try writeTone(file("tone.wav"), seconds: 1)
+        try writePicture(file("tall.png"))
+        let phone = await MediaDetails.read(file("phone.mov"), kind: .video), tone = await MediaDetails.read(file("tone.wav"), kind: .audio),
+            picture = await MediaDetails.read(file("tall.png"), kind: .picture), none = await MediaDetails.read(file("no.mov"), kind: .video)
+        check(phone?.size == CGSize(width: 720, height: 1280) && phone?.isTurned == true && phone?.video == "H.264" && phone?.audio == nil
+              && abs((phone?.fps ?? 0) - 30) < 0.5 && phone?.isHDR == false && (phone?.bytes ?? 0) > 0, "Details of a video filmed upright", "\(String(describing: phone))")
+        check(tone?.channels == 1 && tone?.sampleRate == 44_100 && tone?.audio == "Uncompressed", "Details of a sound", "\(String(describing: tone))")
+        let real = Renderer.shared.picture(file("tall.png"), maxPixels: 5000)?.bitmap
+        check(picture?.size == CGSize(width: real?.width ?? 0, height: real?.height ?? 0) && picture?.type != nil && none == nil, "Details of a picture, and none for a missing file",
+              "\(String(describing: picture))")
     }
 
     private static func choosingFormats() {

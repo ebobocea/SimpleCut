@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum PanelTab: String { case transitions, effects, adjust }
+enum PanelTab: String { case transitions, effects, adjust, info }
 
 struct EffectsPanel: View {
     @ObservedObject var model: AppModel
@@ -12,6 +12,7 @@ struct EffectsPanel: View {
                     Text("Transitions").tag(PanelTab.transitions)
                     Text("Effects").tag(PanelTab.effects)
                     Text("Adjust").tag(PanelTab.adjust)
+                    Text("Info").tag(PanelTab.info)
                 }
                 .pickerStyle(.segmented).labelsHidden()
                 Button { model.showsEffects = false } label: { Image(systemName: "xmark") }
@@ -24,12 +25,13 @@ struct EffectsPanel: View {
                     case .transitions: transitions
                     case .effects: effects
                     case .adjust: AdjustPanel(model: model)
+                    case .info: InfoPanel(model: model)
                     }
                 }
                 .padding(.horizontal, 12).padding(.bottom, 12)
             }
             // Kept in sight below the tiles, so nothing about the selected clip needs scrolling to find.
-            if model.panelTab == .adjust {} else if let clip = model.selectedClip {
+            if model.panelTab == .adjust || model.panelTab == .info {} else if let clip = model.selectedClip {
                 Divider()
                 VStack(alignment: .leading, spacing: 10) { settings(clip) }.padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)

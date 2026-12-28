@@ -41,13 +41,22 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(showsEffects, forKey: "showsEffects") }
     }
     /// Selected timeline clips, in the order they were clicked.
-    @Published private(set) var selected: [UUID] = []
+    @Published private(set) var selected: [UUID] = [] {
+        didSet { if selected != oldValue, let used = usedItem { infoItem = used } }
+    }
     /// The clip clicked last. Setting it selects that clip alone.
     var selection: UUID? {
         get { selected.last }
         set { selected = newValue.map { [$0] } ?? [] }
     }
     @Published var librarySelection: Set<UUID> = []
+    var libraryAnchor: UUID?      // where a ⇧-click starts from
+    @Published var libraryFilter = LibraryFilter.all      // not remembered, so that no file seems to be gone at the next launch
+    @Published var libraryLayout = LibraryLayout(rawValue: UserDefaults.standard.string(forKey: "libraryLayout") ?? "") ?? .list {
+        didSet { UserDefaults.standard.set(libraryLayout.rawValue, forKey: "libraryLayout") }
+    }
+    /// The file the Info tab describes.
+    @Published var infoItem: MediaItem?
     @Published var pixelsPerFrame = 4.0
     /// How tall the tracks are; 1 fits them all into the space.
     @Published var rowScale = min(max(UserDefaults.standard.object(forKey: "rowScale") as? Double ?? 1, Zoom.lowest), Zoom.tallest) {
@@ -509,6 +518,8 @@ final class AppModel: ObservableObject {
             } catch { problems.append(error.localizedDescription) }
         }
         saveLibrary()
+        // New files must not arrive out of sight.
+        if !items.allSatisfy(libraryFilter.shows) { libraryFilter = .all }
         if !problems.isEmpty { errorMessage = problems.joined(separator: "\n") }
         return items
     }
@@ -516,6 +527,7 @@ final class AppModel: ObservableObject {
     func removeFromLibrary(_ ids: Set<UUID>) {
         library.removeAll { ids.contains($0.id) }
         librarySelection.subtract(ids)
+        if let shown = infoItem, ids.contains(shown.id) { infoItem = usedItem }
         saveLibrary()
     }
 
@@ -534,6 +546,7 @@ final class AppModel: ObservableObject {
                 found.id = item.id
                 if let i = library.firstIndex(where: { $0.id == item.id }) { library[i] = found; saveLibrary() }
                 history.updateMedia(found)
+                if infoItem?.id == found.id { infoItem = found }
                 if project.mediaItem(item.id) != nil { edit { $0.remember(found) } }
             } catch { errorMessage = error.localizedDescription }
         }
