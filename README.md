@@ -4,6 +4,28 @@ A simple video editor for the Mac, written in Swift with Apple's own frameworks 
 
 ![SimpleCut with the showcase project open](screenshot.jpg)
 
+## Why it exists
+
+SimpleCut was made for one situation: an older MacBook Pro that Apple no longer supports, upgraded to macOS Sequoia with [OpenCore Legacy Patcher](https://github.com/dortania/OpenCore-Legacy-Patcher). The upgrade worked, but iMovie kept crashing because of the graphics drivers. The laptop was still good enough to edit video, so it needed an editor that didn't depend on those drivers behaving perfectly.
+
+The Mac it was designed for:
+
+| | |
+|---|---|
+| **Model** | MacBook Pro (Retina, 15-inch, Mid 2015) |
+| **Processor** | 2.2 GHz quad-core Intel Core i7 |
+| **Graphics** | Intel Iris Pro, 1536 MB |
+| **Memory** | 16 GB |
+| **System** | macOS Sequoia 15, installed with OpenCore Legacy Patcher |
+
+How SimpleCut copes with unreliable graphics:
+
+- It tests the graphics in a separate process first, so a driver crash there doesn't take the app down with it.
+- If the test fails, it draws the picture with the processor instead. That is slower, but it works.
+- It uses no custom graphics code (Metal shaders) of its own.
+
+It isn't only for patched Macs. It should run on any Mac with macOS 13 or later.
+
 ## Download
 
 Get **SimpleCut.dmg** from the [latest release](../../releases/latest), open it, and drag SimpleCut into Applications. It needs macOS 13 or later.
