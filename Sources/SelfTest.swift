@@ -34,7 +34,9 @@ enum SelfTest {
                 try collecting(folder.appendingPathComponent("Collect"))
                 try titles(folder)
                 try saving(folder.appendingPathComponent("Support"))
+                choosingFormats()
             }
+            if wants("formats") { try await checkFormats(folder.appendingPathComponent("formats")) }
             let graphics = wants("graphics") ? await GraphicsCheck.runSeparately() : .failed
             if wants("graphics") { print(graphics != .failed ? "  INFO  The graphics chip draws correctly and will be used."
                            : "  INFO  The graphics chip did not pass; SimpleCut will draw with the processor.") }
@@ -710,6 +712,78 @@ enum SelfTest {
         check(before < 0.01 && after > 0.1, "Split sound moves on its own (\(label))", "\(before) / \(after)")
     }
 
+    private static func choosingFormats() {
+        let all = HEVCSupport(hd: .hardware, uhd: .processor), small = HEVCSupport(hd: .processor, uhd: .none), none = HEVCSupport()
+        check(all.usable(.hevc, .hd) == .hevc && all.usable(.hevc, .uhd) == .hevc && all.usable(.h264, .hd) == .h264,
+              "HEVC is used when it is chosen and works")
+        check(ExportEstimate(bytes: 20_000_000, seconds: 5, most: 75_000_000).text.contains(" to ") && !ExportEstimate(bytes: 20_000_000, seconds: 5).text.contains(" to "),
+              "The size estimate shows a range when it is unsure")
+        check(small.usable(.hevc, .hd) == .hevc && small.usable(.hevc, .uhd) == .h264 && none.usable(.hevc, .hd) == .h264,
+              "H.264 is used where HEVC does not work")
+    }
+
+    /// Every format and size: the right codec, size, length, picture and sound.
+    private static func checkFormats(_ folder: URL) async throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        let begun = Date(), support = await HEVCCheck.runSeparately()
+        for quality in ExportQuality.allCases {
+            switch support.result(quality) {
+            case .hardware: print("  INFO  HEVC in \(quality.label) works, and this Mac has hardware for it.")
+            case .processor: print("  INFO  HEVC in \(quality.label) works, but without hardware for it, so it is slow.")
+            case .none: print("  INFO  HEVC in \(quality.label) does not work on this Mac, so only H.264 is offered.")
+            }
+        }
+        print(String(format: "  INFO  Trying HEVC took %.1f seconds. This happens once.", Date().timeIntervalSince(begun)))
+
+        // Two seconds that get lighter, with sound in the second half only.
+        try await Filler.writeVideo(to: file("ramp.mov"), size: CGSize(width: 1280, height: 720), fps: 25, frames: 50) { UInt8(40 + $0 * 3) }
+        try writeTone(file("tone.wav"), seconds: 1)
+        let film = try await Importer.item(for: file("ramp.mov")), tone = try await Importer.item(for: file("tone.wav"))
+        var project = Project()
+        project.fps = 25
+        project.remember(film); project.remember(tone)
+        project.insertMain(project.newClip(for: film), at: 0)
+        project.insertFree(project.newClip(for: tone), near: 25, on: .audio(0))
+        let shapes: [(FrameShape, ExportQuality)] = [(.landscape, .hd), (.landscape, .uhd), (.portrait, .hd), (.square, .hd)]
+        for codec in ExportCodec.allCases {
+            for (shape, quality) in shapes where codec == .h264 || support.result(quality) != .none {
+                project.shape = shape
+                project.main[0].fills = true
+                let name = "\(codec.label), \(quality.label), \(shape.label)", output = file("\(codec.rawValue)-\(shape.rawValue)-\(quality.rawValue).mp4")
+                let begun = Date()
+                try await Exporter().export(project, quality: quality, codec: codec, to: output) { _ in }
+                let time = Date().timeIntervalSince(begun), asset = AVURLAsset(url: output)
+                guard let track = try await asset.loadTracks(withMediaType: .video).first else { check(false, "\(name): there is a picture"); continue }
+                let found = try await HEVCCheck.codec(of: track), size = try await track.load(.naturalSize)
+                check(found == codec.type, "\(name): the right codec", "\(String(describing: found))")
+                check(size == quality.size(shape), "\(name): the right size", "\(size)")
+                let length = try await asset.load(.duration).seconds, picture = try await track.load(.timeRange).duration.seconds
+                check(abs(length - 2) < 0.05 && abs(picture - 2) < 0.05, "\(name): the right length", "\(length) \(picture)")
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = .zero
+                var shades: [Int] = []
+                for frame in [5, 25, 45] { shades.append(try await Frame(generator, frame).at(0.5, 0.5)[0]) }
+                check(zip(shades, [55, 115, 175]).allSatisfy { abs($0 - $1) <= 6 }, "\(name): the right picture at the right time", "\(shades)")
+                let sounds = try await asset.loadTracks(withMediaType: .audio).count
+                let quiet = try await level(asset, from: 0.1, to: 0.8), loud = try await level(asset, from: 1.2, to: 1.8)
+                check(sounds == 1 && quiet < 0.01 && loud > 0.1, "\(name): the sound is in the right place", "\(sounds) \(quiet) \(loud)")
+                if shape == .landscape { print(String(format: "  INFO  %@ %@: 2 seconds took %.1f seconds.", codec.label, quality.label, time)) }
+            }
+        }
+        // Dark greys once came out nearly black on an older Mac, so HEVC is checked for that too.
+        guard support.hd != .none else { return }
+        let wanted = ColourCheck.greys.map(Int.init)
+        for labelled in [true, false] {
+            let source = file("greys-\(labelled).mov")
+            try await ColourCheck.write(source, labelled: labelled)
+            let made = try await ColourCheck.export(source, codec: .hevc, to: file("greys-\(labelled).mp4"))
+            check(zip(made.greys, wanted).allSatisfy { abs($0 - $1) <= 8 } && made.label == AVVideoTransferFunction_ITU_R_709_2,
+                  "HEVC keeps greys right, video \(labelled ? "with" : "without") a colour label", "\(made)")
+        }
+    }
+
     private static func checkEffects(_ folder: URL, _ label: String) async throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         // 0–25 white film fading in for 10 frames, 25–50 the same film fading out for 10; loud sound with fades; a title.
@@ -1326,6 +1400,7 @@ enum SelfTest {
         let guess = try await Exporter.estimate(movie, quality: .hd, soundOnly: false)
         try await Exporter().export(movie, quality: .hd, to: file("movie.mp4")) { _ in }
         let real = (try FileManager.default.attributesOfItem(atPath: file("movie.mp4").path)[.size] as? NSNumber)?.doubleValue ?? 0
+        check(guess.most == 0 || real <= Double(guess.most) * 1.1, "The film is no larger than the estimate allows (\(label))", "\(real) for \(guess.most)")
         check(guess.bytes > 0 && Double(guess.bytes) / real > 0.4 && Double(guess.bytes) / real < 2.5, "The size estimate is close (\(label))", "\(guess.bytes) for \(real)")
         print(String(format: "  INFO  Size estimate was %.0f%% of the real size (%@).", Double(guess.bytes) / real * 100, label))
         let speed = try await Builder.build(blurred, size: CGSize(width: 1280, height: 720), highQuality: false)

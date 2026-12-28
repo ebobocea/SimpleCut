@@ -636,23 +636,6 @@ enum GraphicsCheck {
 
     /// Starts the check in a separate process and waits up to 30 seconds for it.
     static func runSeparately() async -> Result {
-        guard let program = Bundle.main.executableURL else { return .failed }
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global().async {
-                let process = Process()
-                process.executableURL = program
-                process.arguments = ["--graphics-check"]
-                process.standardOutput = FileHandle.nullDevice
-                process.standardError = FileHandle.nullDevice
-                guard (try? process.run()) != nil else { return continuation.resume(returning: .failed) }
-                let deadline = Date().addingTimeInterval(30)
-                while process.isRunning && Date() < deadline { usleep(50_000) }
-                if process.isRunning {
-                    process.terminate()
-                    return continuation.resume(returning: .failed)
-                }
-                continuation.resume(returning: process.terminationReason == .exit ? Result(rawValue: process.terminationStatus) ?? .failed : .failed)
-            }
-        }
+        await SeparateCheck.run(["--graphics-check"], limit: 30).flatMap(Result.init) ?? .failed
     }
 }

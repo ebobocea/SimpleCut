@@ -77,8 +77,8 @@ enum ColourCheck {
     }
 
     /// Exports and reads back the greys and the label.
-    static func export(_ url: URL, to output: URL) async throws -> (greys: [Int], label: String?) {
-        try await Exporter().export(try await project(url), quality: .hd, to: output) { _ in }
+    static func export(_ url: URL, codec: ExportCodec = .h264, to output: URL) async throws -> (greys: [Int], label: String?) {
+        try await Exporter().export(try await project(url), quality: .hd, codec: codec, to: output) { _ in }
         let asset = AVURLAsset(url: output)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { return ([], nil) }
         return (try await read(asset, nil), try await SourceInfo.label(track).transfer)

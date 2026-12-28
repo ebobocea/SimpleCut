@@ -426,8 +426,10 @@ struct ExportView: View {
                 }
                 Text(pixels).monospacedDigit()
                 }
+                if model.exportKind == .video { format }
                 Text(advice)
                     .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)     // wraps instead of being cut off
                 if model.exportKind != .frame {
                     HStack(spacing: 8) {
                         if let estimate = model.estimate { Text(estimate.text) } else {
@@ -446,18 +448,39 @@ struct ExportView: View {
         }
         .padding(20).frame(width: 400)
         .interactiveDismissDisabled(model.exportProgress != nil)
-        .onAppear { model.updateEstimate() }
+        .onAppear { model.updateEstimate(); model.checkHEVC() }
         .onDisappear { model.estimateTask?.cancel() }
         .onChange(of: model.exportKind) { _ in model.updateEstimate() }
         .onChange(of: model.exportQuality) { _ in model.updateEstimate() }
+        .onChange(of: model.exportCodec) { _ in model.updateEstimate() }
         .onChange(of: model.project.shape) { _ in model.updateEstimate() }
+    }
+    /// HEVC is offered only where a trial export worked.
+    @ViewBuilder private var format: some View {
+        if model.offersHEVC {
+            Picker("Format", selection: $model.exportCodec) {
+                ForEach(ExportCodec.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+        } else if model.isCheckingHEVC {
+            Text("Checking whether this Mac can also export HEVC…").font(.caption).foregroundColor(.secondary)
+        }
     }
     private var advice: String {
         switch model.exportKind {
-        case .video: return model.exportQuality == .uhd ? "MP4. 4K is slow on older Macs and makes large files." : "MP4. Best for most uses."
+        case .video: return videoAdvice
         case .sound: return "All the sound on the timeline, mixed, as an M4A file."
         case .frame: return "The picture at the red playhead, as a PNG file."
         }
+    }
+    private var videoAdvice: String {
+        let large = model.exportQuality == .uhd
+        guard model.codec == .hevc else {
+            return large ? "MP4. 4K is slow on older Macs and makes large files." : "MP4. Plays almost everywhere."
+        }
+        let slow = model.hevc?.result(model.exportQuality) == .processor
+        return "MP4. Usually a smaller file, but some older devices and websites cannot play it."
+            + (slow ? " This Mac has no HEVC hardware, so it is slow." : "")
     }
     private var pixels: String {
         let size = model.exportQuality.size(model.project.shape)

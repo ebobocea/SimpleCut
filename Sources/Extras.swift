@@ -183,29 +183,38 @@ extension AppModel {
         estimateTask?.cancel()
         estimate = nil
         guard showsExport, exportProgress == nil, exportKind != .frame, !project.isEmpty else { return }
-        let project = project, quality = exportQuality, soundOnly = exportKind == .sound
+        let project = project, quality = exportQuality, codec = codec, soundOnly = exportKind == .sound
         estimateTask = Task {
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
-            let found = try? await Exporter.estimate(project, quality: quality, soundOnly: soundOnly)
+            let found = try? await Exporter.estimate(project, quality: quality, codec: codec, soundOnly: soundOnly)
             if !Task.isCancelled { estimate = found ?? ExportEstimate(bytes: 0, seconds: 0) }
         }
     }
 }
 
 struct ExportEstimate: Equatable {
-    var bytes: Int64              // 0 when it could not be worked out
+    /// From exporting short pieces; 0 when it could not be worked out. macOS packs short pieces tightly, so a whole film is often larger.
+    var bytes: Int64
     var seconds: Double
+    /// What macOS expects at the most for this format and size, or 0.
+    var most: Int64 = 0
 
     var text: String {
         guard bytes > 0 else { return "The size could not be estimated." }
+        /// Two figures are plenty for an estimate: 21 MB, not 20.7 MB.
+        func rough(_ bytes: Int64) -> String {
+            let step = pow(10, floor(log10(Double(max(bytes, 1)))) - 1)
+            return Collector.sizeText(Int64((Double(bytes) / step).rounded() * step))
+        }
         let time = seconds < 60 ? "less than a minute" : "about \(Int((seconds / 60).rounded(.up))) minutes"
-        return "About \(Collector.sizeText(bytes)), and \(time) on this Mac."
+        let size = Double(most) > Double(bytes) * 1.3 ? "\(rough(bytes)) to \(rough(most))" : rough(bytes)
+        return "About \(size). Takes \(time)."
     }
 }
 
 extension Exporter {
-    static func estimate(_ project: Project, quality: ExportQuality, soundOnly: Bool) async throws -> ExportEstimate {
+    static func estimate(_ project: Project, quality: ExportQuality, codec: ExportCodec = .h264, soundOnly: Bool) async throws -> ExportEstimate {
         let length = Double(project.total) / Double(project.fps), piece = min(2, length)
         // Two different moments, because a still title and a busy scene need very different amounts.
         let starts = length <= 4 ? [0] : [length * 0.25 - piece / 2, length * 0.7 - piece / 2].map { max(0, $0) }
@@ -216,7 +225,7 @@ extension Exporter {
             defer { try? FileManager.default.removeItem(at: url) }
             let job = Exporter(), begun = Date()
             try await withTaskCancellationHandler {
-                try await job.export(project, quality: quality, soundOnly: soundOnly,
+                try await job.export(project, quality: quality, codec: codec, soundOnly: soundOnly,
                                      part: CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), duration: CMTime(seconds: piece, preferredTimescale: 600)),
                                      to: url) { _ in }
             } onCancel: { job.cancel() }
@@ -224,6 +233,15 @@ extension Exporter {
             bytes += Double((try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0)
         }
         let share = length / (piece * Double(starts.count))
-        return ExportEstimate(bytes: Int64(bytes * share), seconds: time * share)
+        return ExportEstimate(bytes: Int64(bytes * share), seconds: time * share, most: soundOnly ? 0 : await most(project, quality, codec))
+    }
+
+    private static func most(_ project: Project, _ quality: ExportQuality, _ codec: ExportCodec) async -> Int64 {
+        guard let built = try? await Builder.build(project, size: quality.size(project.shape), highQuality: true),
+              let session = AVAssetExportSession(asset: built.composition, presetName: codec.preset(quality)) else { return 0 }
+        session.videoComposition = built.videoComposition
+        session.audioMix = built.audioMix
+        session.outputFileType = .mp4
+        return (try? await session.estimatedOutputFileLengthInBytes) ?? 0
     }
 }

@@ -10,6 +10,11 @@ enum Program {
             print(Chip.description)
             exit(GraphicsCheck.runHere().rawValue)
         }
+        if let i = arguments.firstIndex(of: "--hevc-check") {
+            let quality = arguments[(i + 1)...].first.flatMap(ExportQuality.init) ?? .hd
+            Task.detached { exit(await HEVCCheck.runHere(quality).rawValue) }
+            dispatchMain()
+        }
         if arguments.contains("--colour-check") {
             Task.detached { exit(await ColourCheck.run() ? 0 : 1) }
             dispatchMain()

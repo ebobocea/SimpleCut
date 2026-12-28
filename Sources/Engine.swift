@@ -362,7 +362,6 @@ enum ExportQuality: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String { self == .hd ? "1080p" : "4K" }
     func size(_ shape: FrameShape) -> CGSize { shape.size(self == .hd ? 1080 : 2160) }
-    var preset: String { self == .hd ? AVAssetExportPreset1920x1080 : AVAssetExportPreset3840x2160 }
 }
 
 enum ExportKind: String, CaseIterable, Identifiable {
@@ -398,7 +397,7 @@ final class Exporter: @unchecked Sendable {
     }
 
     /// Writes to a temporary file first, so a failed export never damages an existing video.
-    func export(_ project: Project, quality: ExportQuality, soundOnly: Bool = false, part: CMTimeRange? = nil, to url: URL,
+    func export(_ project: Project, quality: ExportQuality, codec: ExportCodec = .h264, soundOnly: Bool = false, part: CMTimeRange? = nil, to url: URL,
                 progress: @escaping @Sendable (Double) -> Void) async throws {
         let missing = project.media.filter(\.isMissing).map(\.name)
         guard missing.isEmpty else {
@@ -409,8 +408,8 @@ final class Exporter: @unchecked Sendable {
             guard !built.composition.tracks(withMediaType: .audio).isEmpty else { throw SimpleCutError("There is no sound on the timeline.") }
             built.composition.tracks(withMediaType: .video).forEach(built.composition.removeTrack)
         }
-        guard let session = AVAssetExportSession(asset: built.composition, presetName: soundOnly ? AVAssetExportPresetAppleM4A : quality.preset) else {
-            throw SimpleCutError("This Mac cannot export in \(soundOnly ? "this sound format" : quality.label).")
+        guard let session = AVAssetExportSession(asset: built.composition, presetName: soundOnly ? AVAssetExportPresetAppleM4A : codec.preset(quality)) else {
+            throw SimpleCutError("This Mac cannot export in \(soundOnly ? "this sound format" : "\(quality.label) \(codec.label)").")
         }
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".SimpleCut-\(UUID().uuidString).\(soundOnly ? "m4a" : "mp4")")
         defer { try? FileManager.default.removeItem(at: temporary) }

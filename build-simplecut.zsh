@@ -426,6 +426,10 @@ final class AppModel: ObservableObject {
     var estimateTask: Task<Void, Never>?
     @Published var exportQuality = ExportQuality.hd
     @Published var exportKind = ExportKind.video
+    @Published var exportCodec = ExportCodec.h264
+    /// What this Mac can do in HEVC; nil until it has been tried.
+    @Published var hevc: HEVCSupport?
+    @Published var isCheckingHEVC = false
     @Published var exportProgress: Double?
     @Published var exportedURL: URL?
     static let usualDrawing = "Drawing: graphics chip"
@@ -515,6 +519,11 @@ final class AppModel: ObservableObject {
             let result = GraphicsCheck.Result(rawValue: Int32(defaults.integer(forKey: "graphicsCheckResult"))) ?? .failed
             useGraphics(result != .failed, readingOnProcessor: result == .readsOnProcessor)
             return
+        }
+        if force {
+            // The answer about HEVC may have changed too; it is tried again when the Export window opens.
+            defaults.removeObject(forKey: "hevcCheckVersion")
+            hevc = nil
         }
         drawingMode = "Checking graphics…"
         Task {
@@ -1181,7 +1190,7 @@ final class AppModel: ObservableObject {
 
     func export(_ quality: ExportQuality) {
         let panel = NSSavePanel()
-        let kind = exportKind, frame = transport.playhead
+        let kind = exportKind, codec = codec, frame = transport.playhead
         panel.allowedContentTypes = [kind == .video ? .mpeg4Movie : (kind == .sound ? .mpeg4Audio : .png)]
         panel.nameFieldStringValue = projectName
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -1197,7 +1206,7 @@ final class AppModel: ObservableObject {
                 if kind == .frame {
                     try await Exporter.exportFrame(project, frame: frame, quality: quality, to: url)
                 } else {
-                    try await job.export(project, quality: quality, soundOnly: kind == .sound, to: url) { value in
+                    try await job.export(project, quality: quality, codec: codec, soundOnly: kind == .sound, to: url) { value in
                         Task { @MainActor in
                             if self.exportProgress != nil { self.exportProgress = value }
                         }
@@ -1207,7 +1216,8 @@ final class AppModel: ObservableObject {
             } catch is CancellationError {
             } catch {
                 showsExport = false
-                errorMessage = "The export failed.\n\(error.localizedDescription)"
+                let advice = kind == .video && codec == .hevc ? "\n\nTry again with the H.264 format." : ""
+                errorMessage = "The export failed.\n\(error.localizedDescription)" + advice
             }
             exportProgress = nil
             exporter = nil
@@ -1215,6 +1225,158 @@ final class AppModel: ObservableObject {
     }
 
     func cancelExport() { exporter?.cancel() }
+}
+SIMPLECUT_END
+cat > "$WORK/src/Codecs.swift" <<'SIMPLECUT_END'
+import AVFoundation
+import VideoToolbox
+
+/// How the picture is packed in an exported video.
+enum ExportCodec: String, CaseIterable, Identifiable {
+    case h264, hevc
+    var id: String { rawValue }
+    var label: String { self == .h264 ? "H.264" : "HEVC" }
+    var type: CMVideoCodecType { self == .h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC }
+
+    func preset(_ quality: ExportQuality) -> String {
+        switch (self, quality) {
+        case (.h264, .hd): return AVAssetExportPreset1920x1080
+        case (.h264, .uhd): return AVAssetExportPreset3840x2160
+        case (.hevc, .hd): return AVAssetExportPresetHEVC1920x1080
+        case (.hevc, .uhd): return AVAssetExportPresetHEVC3840x2160
+        }
+    }
+}
+
+/// What this Mac can really export in HEVC, found by trying it.
+struct HEVCSupport: Equatable {
+    enum Result: Int32 { case none = 1, processor = 20, hardware = 21 }
+    var hd = Result.none, uhd = Result.none
+
+    func result(_ quality: ExportQuality) -> Result { quality == .hd ? hd : uhd }
+    /// H.264 always works, so it is used whenever HEVC does not.
+    func usable(_ wanted: ExportCodec, _ quality: ExportQuality) -> ExportCodec { result(quality) == .none ? .h264 : wanted }
+}
+
+/// macOS may list an encoder that then fails, so this makes a tiny film and looks at it.
+/// Like the graphics check it runs in a separate process (`SimpleCut --hevc-check hd`), once for each size.
+enum HEVCCheck {
+    static func runHere(_ quality: ExportQuality) async -> HEVCSupport.Result {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SimpleCut-hevc-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            if let problem = try await problem(quality, folder) {
+                print("HEVC in \(quality.label): \(problem)")
+                return .none
+            }
+        } catch {
+            print("HEVC in \(quality.label): \(error)")
+            return .none
+        }
+        return hasHardware ? .hardware : .processor
+    }
+
+    /// What is wrong with a trial film, or nil if it is good.
+    private static func problem(_ quality: ExportQuality, _ folder: URL) async throws -> String? {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let film = folder.appendingPathComponent("grey.mov"), output = folder.appendingPathComponent("trial.mp4")
+        try await Filler.writeVideo(to: film, size: CGSize(width: 640, height: 360), fps: 25, frames: 5) { _ in 150 }
+        let item = try await Importer.item(for: film)
+        var project = Project()
+        project.fps = 25
+        project.remember(item)
+        project.insertMain(project.newClip(for: item), at: 0)
+        try await Exporter().export(project, quality: quality, codec: .hevc, to: output) { _ in }
+
+        let asset = AVURLAsset(url: output)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { return "no picture" }
+        let size = try await track.load(.naturalSize), found = try await codec(of: track)
+        guard size == quality.size(project.shape), found == ExportCodec.hevc.type else { return "wrong size or codec, \(size) \(found ?? 0)" }
+        let image = try await AVAssetImageGenerator(asset: asset).image(at: CMTime(value: 1, timescale: 25)).image
+        var pixel: [UInt8] = [0, 0, 0, 0]
+        guard let space = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return "no drawing" }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return pixel[0..<3].allSatisfy { abs(Int($0) - 150) <= 12 } ? nil : "wrong colour, \(pixel)"
+    }
+
+    static func codec(of track: AVAssetTrack) async throws -> CMVideoCodecType? {
+        try await track.load(.formatDescriptions).first.map(CMFormatDescriptionGetMediaSubType)
+    }
+
+    /// Whether macOS lists a hardware encoder for HEVC.
+    private static var hasHardware: Bool {
+        var list: CFArray?
+        guard VTCopyVideoEncoderList(nil, &list) == noErr, let encoders = list as? [[CFString: Any]] else { return false }
+        return encoders.contains {
+            ($0[kVTVideoEncoderList_CodecType] as? UInt32) == kCMVideoCodecType_HEVC
+                && ($0[kVTVideoEncoderList_IsHardwareAccelerated] as? Bool) == true
+        }
+    }
+
+    static func runSeparately() async -> HEVCSupport {
+        func result(_ quality: ExportQuality) async -> HEVCSupport.Result {
+            let status = await SeparateCheck.run(["--hevc-check", quality.rawValue], limit: quality == .hd ? 40 : 90)
+            return status.flatMap(HEVCSupport.Result.init) ?? .none
+        }
+        let hd = await result(.hd)
+        // A Mac that cannot make 1080p has no chance at 4K.
+        return HEVCSupport(hd: hd, uhd: hd == .none ? .none : await result(.uhd))
+    }
+}
+
+/// Runs this program again with other arguments, so that a crash there cannot take the app down.
+enum SeparateCheck {
+    /// The exit status, or nil if it crashed, hung or did not start.
+    static func run(_ arguments: [String], limit: TimeInterval) async -> Int32? {
+        guard let program = Bundle.main.executableURL else { return nil }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                let process = Process()
+                process.executableURL = program
+                process.arguments = arguments
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                guard (try? process.run()) != nil else { return continuation.resume(returning: nil) }
+                let deadline = Date().addingTimeInterval(limit)
+                while process.isRunning && Date() < deadline { usleep(50_000) }
+                if process.isRunning {
+                    process.terminate()
+                    return continuation.resume(returning: nil)
+                }
+                continuation.resume(returning: process.terminationReason == .exit ? process.terminationStatus : nil)
+            }
+        }
+    }
+}
+
+extension AppModel {
+    /// The format an export will really use.
+    var codec: ExportCodec { hevc?.usable(exportCodec, exportQuality) ?? .h264 }
+    var offersHEVC: Bool { hevc.map { $0.result(exportQuality) != .none } ?? false }
+
+    /// The first time the Export window opens on this version of macOS, tries HEVC. After that the answer is remembered.
+    func checkHEVC() {
+        guard hevc == nil, !isCheckingHEVC else { return }
+        let defaults = UserDefaults.standard
+        let version = ProcessInfo.processInfo.operatingSystemVersionString + " / hevc 1" + (Chip.isNative ? " / arm64" : "")
+        if defaults.string(forKey: "hevcCheckVersion") == version {
+            func saved(_ key: String) -> HEVCSupport.Result { HEVCSupport.Result(rawValue: Int32(defaults.integer(forKey: key))) ?? .none }
+            hevc = HEVCSupport(hd: saved("hevcCheckHD"), uhd: saved("hevcCheckUHD"))
+            return
+        }
+        isCheckingHEVC = true
+        Task {
+            await estimateTask?.value        // the size estimate is what people look at first
+            let found = await HEVCCheck.runSeparately()
+            defaults.set(version, forKey: "hevcCheckVersion")
+            defaults.set(Int(found.hd.rawValue), forKey: "hevcCheckHD")
+            defaults.set(Int(found.uhd.rawValue), forKey: "hevcCheckUHD")
+            hevc = found
+            isCheckingHEVC = false
+        }
+    }
 }
 SIMPLECUT_END
 cat > "$WORK/src/Collect.swift" <<'SIMPLECUT_END'
@@ -1446,8 +1608,8 @@ enum ColourCheck {
     }
 
     /// Exports and reads back the greys and the label.
-    static func export(_ url: URL, to output: URL) async throws -> (greys: [Int], label: String?) {
-        try await Exporter().export(try await project(url), quality: .hd, to: output) { _ in }
+    static func export(_ url: URL, codec: ExportCodec = .h264, to output: URL) async throws -> (greys: [Int], label: String?) {
+        try await Exporter().export(try await project(url), quality: .hd, codec: codec, to: output) { _ in }
         let asset = AVURLAsset(url: output)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { return ([], nil) }
         return (try await read(asset, nil), try await SourceInfo.label(track).transfer)
@@ -2686,7 +2848,6 @@ enum ExportQuality: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String { self == .hd ? "1080p" : "4K" }
     func size(_ shape: FrameShape) -> CGSize { shape.size(self == .hd ? 1080 : 2160) }
-    var preset: String { self == .hd ? AVAssetExportPreset1920x1080 : AVAssetExportPreset3840x2160 }
 }
 
 enum ExportKind: String, CaseIterable, Identifiable {
@@ -2722,7 +2883,7 @@ final class Exporter: @unchecked Sendable {
     }
 
     /// Writes to a temporary file first, so a failed export never damages an existing video.
-    func export(_ project: Project, quality: ExportQuality, soundOnly: Bool = false, part: CMTimeRange? = nil, to url: URL,
+    func export(_ project: Project, quality: ExportQuality, codec: ExportCodec = .h264, soundOnly: Bool = false, part: CMTimeRange? = nil, to url: URL,
                 progress: @escaping @Sendable (Double) -> Void) async throws {
         let missing = project.media.filter(\.isMissing).map(\.name)
         guard missing.isEmpty else {
@@ -2733,8 +2894,8 @@ final class Exporter: @unchecked Sendable {
             guard !built.composition.tracks(withMediaType: .audio).isEmpty else { throw SimpleCutError("There is no sound on the timeline.") }
             built.composition.tracks(withMediaType: .video).forEach(built.composition.removeTrack)
         }
-        guard let session = AVAssetExportSession(asset: built.composition, presetName: soundOnly ? AVAssetExportPresetAppleM4A : quality.preset) else {
-            throw SimpleCutError("This Mac cannot export in \(soundOnly ? "this sound format" : quality.label).")
+        guard let session = AVAssetExportSession(asset: built.composition, presetName: soundOnly ? AVAssetExportPresetAppleM4A : codec.preset(quality)) else {
+            throw SimpleCutError("This Mac cannot export in \(soundOnly ? "this sound format" : "\(quality.label) \(codec.label)").")
         }
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".SimpleCut-\(UUID().uuidString).\(soundOnly ? "m4a" : "mp4")")
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -2958,29 +3119,38 @@ extension AppModel {
         estimateTask?.cancel()
         estimate = nil
         guard showsExport, exportProgress == nil, exportKind != .frame, !project.isEmpty else { return }
-        let project = project, quality = exportQuality, soundOnly = exportKind == .sound
+        let project = project, quality = exportQuality, codec = codec, soundOnly = exportKind == .sound
         estimateTask = Task {
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
-            let found = try? await Exporter.estimate(project, quality: quality, soundOnly: soundOnly)
+            let found = try? await Exporter.estimate(project, quality: quality, codec: codec, soundOnly: soundOnly)
             if !Task.isCancelled { estimate = found ?? ExportEstimate(bytes: 0, seconds: 0) }
         }
     }
 }
 
 struct ExportEstimate: Equatable {
-    var bytes: Int64              // 0 when it could not be worked out
+    /// From exporting short pieces; 0 when it could not be worked out. macOS packs short pieces tightly, so a whole film is often larger.
+    var bytes: Int64
     var seconds: Double
+    /// What macOS expects at the most for this format and size, or 0.
+    var most: Int64 = 0
 
     var text: String {
         guard bytes > 0 else { return "The size could not be estimated." }
+        /// Two figures are plenty for an estimate: 21 MB, not 20.7 MB.
+        func rough(_ bytes: Int64) -> String {
+            let step = pow(10, floor(log10(Double(max(bytes, 1)))) - 1)
+            return Collector.sizeText(Int64((Double(bytes) / step).rounded() * step))
+        }
         let time = seconds < 60 ? "less than a minute" : "about \(Int((seconds / 60).rounded(.up))) minutes"
-        return "About \(Collector.sizeText(bytes)), and \(time) on this Mac."
+        let size = Double(most) > Double(bytes) * 1.3 ? "\(rough(bytes)) to \(rough(most))" : rough(bytes)
+        return "About \(size). Takes \(time)."
     }
 }
 
 extension Exporter {
-    static func estimate(_ project: Project, quality: ExportQuality, soundOnly: Bool) async throws -> ExportEstimate {
+    static func estimate(_ project: Project, quality: ExportQuality, codec: ExportCodec = .h264, soundOnly: Bool) async throws -> ExportEstimate {
         let length = Double(project.total) / Double(project.fps), piece = min(2, length)
         // Two different moments, because a still title and a busy scene need very different amounts.
         let starts = length <= 4 ? [0] : [length * 0.25 - piece / 2, length * 0.7 - piece / 2].map { max(0, $0) }
@@ -2991,7 +3161,7 @@ extension Exporter {
             defer { try? FileManager.default.removeItem(at: url) }
             let job = Exporter(), begun = Date()
             try await withTaskCancellationHandler {
-                try await job.export(project, quality: quality, soundOnly: soundOnly,
+                try await job.export(project, quality: quality, codec: codec, soundOnly: soundOnly,
                                      part: CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), duration: CMTime(seconds: piece, preferredTimescale: 600)),
                                      to: url) { _ in }
             } onCancel: { job.cancel() }
@@ -2999,7 +3169,16 @@ extension Exporter {
             bytes += Double((try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0)
         }
         let share = length / (piece * Double(starts.count))
-        return ExportEstimate(bytes: Int64(bytes * share), seconds: time * share)
+        return ExportEstimate(bytes: Int64(bytes * share), seconds: time * share, most: soundOnly ? 0 : await most(project, quality, codec))
+    }
+
+    private static func most(_ project: Project, _ quality: ExportQuality, _ codec: ExportCodec) async -> Int64 {
+        guard let built = try? await Builder.build(project, size: quality.size(project.shape), highQuality: true),
+              let session = AVAssetExportSession(asset: built.composition, presetName: codec.preset(quality)) else { return 0 }
+        session.videoComposition = built.videoComposition
+        session.audioMix = built.audioMix
+        session.outputFileType = .mp4
+        return (try? await session.estimatedOutputFileLengthInBytes) ?? 0
     }
 }
 SIMPLECUT_END
@@ -3015,6 +3194,11 @@ enum Program {
         if arguments.contains("--graphics-check") {
             print(Chip.description)
             exit(GraphicsCheck.runHere().rawValue)
+        }
+        if let i = arguments.firstIndex(of: "--hevc-check") {
+            let quality = arguments[(i + 1)...].first.flatMap(ExportQuality.init) ?? .hd
+            Task.detached { exit(await HEVCCheck.runHere(quality).rawValue) }
+            dispatchMain()
         }
         if arguments.contains("--colour-check") {
             Task.detached { exit(await ColourCheck.run() ? 0 : 1) }
@@ -4667,24 +4851,7 @@ enum GraphicsCheck {
 
     /// Starts the check in a separate process and waits up to 30 seconds for it.
     static func runSeparately() async -> Result {
-        guard let program = Bundle.main.executableURL else { return .failed }
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global().async {
-                let process = Process()
-                process.executableURL = program
-                process.arguments = ["--graphics-check"]
-                process.standardOutput = FileHandle.nullDevice
-                process.standardError = FileHandle.nullDevice
-                guard (try? process.run()) != nil else { return continuation.resume(returning: .failed) }
-                let deadline = Date().addingTimeInterval(30)
-                while process.isRunning && Date() < deadline { usleep(50_000) }
-                if process.isRunning {
-                    process.terminate()
-                    return continuation.resume(returning: .failed)
-                }
-                continuation.resume(returning: process.terminationReason == .exit ? Result(rawValue: process.terminationStatus) ?? .failed : .failed)
-            }
-        }
+        await SeparateCheck.run(["--graphics-check"], limit: 30).flatMap(Result.init) ?? .failed
     }
 }
 SIMPLECUT_END
@@ -4856,7 +5023,9 @@ enum SelfTest {
                 try collecting(folder.appendingPathComponent("Collect"))
                 try titles(folder)
                 try saving(folder.appendingPathComponent("Support"))
+                choosingFormats()
             }
+            if wants("formats") { try await checkFormats(folder.appendingPathComponent("formats")) }
             let graphics = wants("graphics") ? await GraphicsCheck.runSeparately() : .failed
             if wants("graphics") { print(graphics != .failed ? "  INFO  The graphics chip draws correctly and will be used."
                            : "  INFO  The graphics chip did not pass; SimpleCut will draw with the processor.") }
@@ -5532,6 +5701,78 @@ enum SelfTest {
         check(before < 0.01 && after > 0.1, "Split sound moves on its own (\(label))", "\(before) / \(after)")
     }
 
+    private static func choosingFormats() {
+        let all = HEVCSupport(hd: .hardware, uhd: .processor), small = HEVCSupport(hd: .processor, uhd: .none), none = HEVCSupport()
+        check(all.usable(.hevc, .hd) == .hevc && all.usable(.hevc, .uhd) == .hevc && all.usable(.h264, .hd) == .h264,
+              "HEVC is used when it is chosen and works")
+        check(ExportEstimate(bytes: 20_000_000, seconds: 5, most: 75_000_000).text.contains(" to ") && !ExportEstimate(bytes: 20_000_000, seconds: 5).text.contains(" to "),
+              "The size estimate shows a range when it is unsure")
+        check(small.usable(.hevc, .hd) == .hevc && small.usable(.hevc, .uhd) == .h264 && none.usable(.hevc, .hd) == .h264,
+              "H.264 is used where HEVC does not work")
+    }
+
+    /// Every format and size: the right codec, size, length, picture and sound.
+    private static func checkFormats(_ folder: URL) async throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        let begun = Date(), support = await HEVCCheck.runSeparately()
+        for quality in ExportQuality.allCases {
+            switch support.result(quality) {
+            case .hardware: print("  INFO  HEVC in \(quality.label) works, and this Mac has hardware for it.")
+            case .processor: print("  INFO  HEVC in \(quality.label) works, but without hardware for it, so it is slow.")
+            case .none: print("  INFO  HEVC in \(quality.label) does not work on this Mac, so only H.264 is offered.")
+            }
+        }
+        print(String(format: "  INFO  Trying HEVC took %.1f seconds. This happens once.", Date().timeIntervalSince(begun)))
+
+        // Two seconds that get lighter, with sound in the second half only.
+        try await Filler.writeVideo(to: file("ramp.mov"), size: CGSize(width: 1280, height: 720), fps: 25, frames: 50) { UInt8(40 + $0 * 3) }
+        try writeTone(file("tone.wav"), seconds: 1)
+        let film = try await Importer.item(for: file("ramp.mov")), tone = try await Importer.item(for: file("tone.wav"))
+        var project = Project()
+        project.fps = 25
+        project.remember(film); project.remember(tone)
+        project.insertMain(project.newClip(for: film), at: 0)
+        project.insertFree(project.newClip(for: tone), near: 25, on: .audio(0))
+        let shapes: [(FrameShape, ExportQuality)] = [(.landscape, .hd), (.landscape, .uhd), (.portrait, .hd), (.square, .hd)]
+        for codec in ExportCodec.allCases {
+            for (shape, quality) in shapes where codec == .h264 || support.result(quality) != .none {
+                project.shape = shape
+                project.main[0].fills = true
+                let name = "\(codec.label), \(quality.label), \(shape.label)", output = file("\(codec.rawValue)-\(shape.rawValue)-\(quality.rawValue).mp4")
+                let begun = Date()
+                try await Exporter().export(project, quality: quality, codec: codec, to: output) { _ in }
+                let time = Date().timeIntervalSince(begun), asset = AVURLAsset(url: output)
+                guard let track = try await asset.loadTracks(withMediaType: .video).first else { check(false, "\(name): there is a picture"); continue }
+                let found = try await HEVCCheck.codec(of: track), size = try await track.load(.naturalSize)
+                check(found == codec.type, "\(name): the right codec", "\(String(describing: found))")
+                check(size == quality.size(shape), "\(name): the right size", "\(size)")
+                let length = try await asset.load(.duration).seconds, picture = try await track.load(.timeRange).duration.seconds
+                check(abs(length - 2) < 0.05 && abs(picture - 2) < 0.05, "\(name): the right length", "\(length) \(picture)")
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = .zero
+                var shades: [Int] = []
+                for frame in [5, 25, 45] { shades.append(try await Frame(generator, frame).at(0.5, 0.5)[0]) }
+                check(zip(shades, [55, 115, 175]).allSatisfy { abs($0 - $1) <= 6 }, "\(name): the right picture at the right time", "\(shades)")
+                let sounds = try await asset.loadTracks(withMediaType: .audio).count
+                let quiet = try await level(asset, from: 0.1, to: 0.8), loud = try await level(asset, from: 1.2, to: 1.8)
+                check(sounds == 1 && quiet < 0.01 && loud > 0.1, "\(name): the sound is in the right place", "\(sounds) \(quiet) \(loud)")
+                if shape == .landscape { print(String(format: "  INFO  %@ %@: 2 seconds took %.1f seconds.", codec.label, quality.label, time)) }
+            }
+        }
+        // Dark greys once came out nearly black on an older Mac, so HEVC is checked for that too.
+        guard support.hd != .none else { return }
+        let wanted = ColourCheck.greys.map(Int.init)
+        for labelled in [true, false] {
+            let source = file("greys-\(labelled).mov")
+            try await ColourCheck.write(source, labelled: labelled)
+            let made = try await ColourCheck.export(source, codec: .hevc, to: file("greys-\(labelled).mp4"))
+            check(zip(made.greys, wanted).allSatisfy { abs($0 - $1) <= 8 } && made.label == AVVideoTransferFunction_ITU_R_709_2,
+                  "HEVC keeps greys right, video \(labelled ? "with" : "without") a colour label", "\(made)")
+        }
+    }
+
     private static func checkEffects(_ folder: URL, _ label: String) async throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         // 0–25 white film fading in for 10 frames, 25–50 the same film fading out for 10; loud sound with fades; a title.
@@ -6148,6 +6389,7 @@ enum SelfTest {
         let guess = try await Exporter.estimate(movie, quality: .hd, soundOnly: false)
         try await Exporter().export(movie, quality: .hd, to: file("movie.mp4")) { _ in }
         let real = (try FileManager.default.attributesOfItem(atPath: file("movie.mp4").path)[.size] as? NSNumber)?.doubleValue ?? 0
+        check(guess.most == 0 || real <= Double(guess.most) * 1.1, "The film is no larger than the estimate allows (\(label))", "\(real) for \(guess.most)")
         check(guess.bytes > 0 && Double(guess.bytes) / real > 0.4 && Double(guess.bytes) / real < 2.5, "The size estimate is close (\(label))", "\(guess.bytes) for \(real)")
         print(String(format: "  INFO  Size estimate was %.0f%% of the real size (%@).", Double(guess.bytes) / real * 100, label))
         let speed = try await Builder.build(blurred, size: CGSize(width: 1280, height: 720), highQuality: false)
@@ -9136,8 +9378,10 @@ struct ExportView: View {
                 }
                 Text(pixels).monospacedDigit()
                 }
+                if model.exportKind == .video { format }
                 Text(advice)
                     .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)     // wraps instead of being cut off
                 if model.exportKind != .frame {
                     HStack(spacing: 8) {
                         if let estimate = model.estimate { Text(estimate.text) } else {
@@ -9156,18 +9400,39 @@ struct ExportView: View {
         }
         .padding(20).frame(width: 400)
         .interactiveDismissDisabled(model.exportProgress != nil)
-        .onAppear { model.updateEstimate() }
+        .onAppear { model.updateEstimate(); model.checkHEVC() }
         .onDisappear { model.estimateTask?.cancel() }
         .onChange(of: model.exportKind) { _ in model.updateEstimate() }
         .onChange(of: model.exportQuality) { _ in model.updateEstimate() }
+        .onChange(of: model.exportCodec) { _ in model.updateEstimate() }
         .onChange(of: model.project.shape) { _ in model.updateEstimate() }
+    }
+    /// HEVC is offered only where a trial export worked.
+    @ViewBuilder private var format: some View {
+        if model.offersHEVC {
+            Picker("Format", selection: $model.exportCodec) {
+                ForEach(ExportCodec.allCases) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+        } else if model.isCheckingHEVC {
+            Text("Checking whether this Mac can also export HEVC…").font(.caption).foregroundColor(.secondary)
+        }
     }
     private var advice: String {
         switch model.exportKind {
-        case .video: return model.exportQuality == .uhd ? "MP4. 4K is slow on older Macs and makes large files." : "MP4. Best for most uses."
+        case .video: return videoAdvice
         case .sound: return "All the sound on the timeline, mixed, as an M4A file."
         case .frame: return "The picture at the red playhead, as a PNG file."
         }
+    }
+    private var videoAdvice: String {
+        let large = model.exportQuality == .uhd
+        guard model.codec == .hevc else {
+            return large ? "MP4. 4K is slow on older Macs and makes large files." : "MP4. Plays almost everywhere."
+        }
+        let slow = model.hevc?.result(model.exportQuality) == .processor
+        return "MP4. Usually a smaller file, but some older devices and websites cannot play it."
+            + (slow ? " This Mac has no HEVC hardware, so it is slow." : "")
     }
     private var pixels: String {
         let size = model.exportQuality.size(model.project.shape)

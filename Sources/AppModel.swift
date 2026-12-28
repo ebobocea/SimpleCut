@@ -64,6 +64,10 @@ final class AppModel: ObservableObject {
     var estimateTask: Task<Void, Never>?
     @Published var exportQuality = ExportQuality.hd
     @Published var exportKind = ExportKind.video
+    @Published var exportCodec = ExportCodec.h264
+    /// What this Mac can do in HEVC; nil until it has been tried.
+    @Published var hevc: HEVCSupport?
+    @Published var isCheckingHEVC = false
     @Published var exportProgress: Double?
     @Published var exportedURL: URL?
     static let usualDrawing = "Drawing: graphics chip"
@@ -153,6 +157,11 @@ final class AppModel: ObservableObject {
             let result = GraphicsCheck.Result(rawValue: Int32(defaults.integer(forKey: "graphicsCheckResult"))) ?? .failed
             useGraphics(result != .failed, readingOnProcessor: result == .readsOnProcessor)
             return
+        }
+        if force {
+            // The answer about HEVC may have changed too; it is tried again when the Export window opens.
+            defaults.removeObject(forKey: "hevcCheckVersion")
+            hevc = nil
         }
         drawingMode = "Checking graphics…"
         Task {
@@ -819,7 +828,7 @@ final class AppModel: ObservableObject {
 
     func export(_ quality: ExportQuality) {
         let panel = NSSavePanel()
-        let kind = exportKind, frame = transport.playhead
+        let kind = exportKind, codec = codec, frame = transport.playhead
         panel.allowedContentTypes = [kind == .video ? .mpeg4Movie : (kind == .sound ? .mpeg4Audio : .png)]
         panel.nameFieldStringValue = projectName
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -835,7 +844,7 @@ final class AppModel: ObservableObject {
                 if kind == .frame {
                     try await Exporter.exportFrame(project, frame: frame, quality: quality, to: url)
                 } else {
-                    try await job.export(project, quality: quality, soundOnly: kind == .sound, to: url) { value in
+                    try await job.export(project, quality: quality, codec: codec, soundOnly: kind == .sound, to: url) { value in
                         Task { @MainActor in
                             if self.exportProgress != nil { self.exportProgress = value }
                         }
@@ -845,7 +854,8 @@ final class AppModel: ObservableObject {
             } catch is CancellationError {
             } catch {
                 showsExport = false
-                errorMessage = "The export failed.\n\(error.localizedDescription)"
+                let advice = kind == .video && codec == .hevc ? "\n\nTry again with the H.264 format." : ""
+                errorMessage = "The export failed.\n\(error.localizedDescription)" + advice
             }
             exportProgress = nil
             exporter = nil
