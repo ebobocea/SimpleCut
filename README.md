@@ -6,7 +6,7 @@ A simple video editor for the Mac, written in Swift with Apple's own frameworks 
 
 ## Why it exists
 
-SimpleCut was made for one situation: an older MacBook Pro that Apple no longer supports, upgraded to macOS Sequoia with [OpenCore Legacy Patcher](https://github.com/dortania/OpenCore-Legacy-Patcher). The upgrade worked, but iMovie kept crashing because of the graphics drivers. The laptop was still good enough to edit video, so it needed an editor that didn't depend on those drivers behaving perfectly.
+SimpleCut was made for one situation: an older MacBook Pro that Apple no longer supports, upgraded to macOS Sequoia with [OpenCore Legacy Patcher](https://github.com/dortania/OpenCore-Legacy-Patcher). The upgrade worked, but iMovie kept crashing. The laptop was still good enough to edit video, so it needed an editor that could cope with its graphics drivers.
 
 The Mac it was designed for:
 
@@ -18,11 +18,21 @@ The Mac it was designed for:
 | **Memory** | 16 GB |
 | **System** | macOS Sequoia 15, installed with OpenCore Legacy Patcher |
 
-How SimpleCut copes with unreliable graphics:
+### What went wrong in iMovie
 
+To run Sequoia on this Mac, OpenCore Legacy Patcher puts back older graphics software that Apple has removed. A crash report from iMovie 10.4.4 on macOS 15.7.1 shows iMovie failing about ten seconds after it was opened, while drawing thumbnails:
+
+- iMovie was preparing one of its own Metal shaders (`HGMetalFunctionCache::_createFunctionWithSource`).
+- It called something that wasn't there (`doesNotRecognizeSelector`), and the app crashed.
+- The older graphics software was loaded at the time (`MetalOld.dylib` and `AppleIntelHD5000GraphicsMTLDriver`).
+
+The likely cause is that this version of iMovie expects a newer Metal feature than the older graphics software has. The report doesn't name the missing feature.
+
+### How SimpleCut avoids it
+
+- It has no custom Metal shaders of its own, which is the step where iMovie failed.
 - It tests the graphics in a separate process first, so a driver crash there doesn't take the app down with it.
 - If the test fails, it draws the picture with the processor instead. That is slower, but it works.
-- It uses no custom graphics code (Metal shaders) of its own.
 
 It isn't only for patched Macs. It should run on any Mac with macOS 13 or later.
 
