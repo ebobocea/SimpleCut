@@ -82,7 +82,7 @@ The [Tutorial](Tutorial) folder has everything for a 50-minute lesson. The last 
 - **2 Practice.simplecut**: an unfinished film with eleven tasks written on the picture
 - **Lesson guide.html**: a plan for the teacher, with the answers
 
-The easiest way to get it is **SimpleCut-Tutorial.zip** from the [latest release](../../releases/latest). Keep the whole folder together, because the projects need the Files folder beside them.
+The easiest way to get it is to [download SimpleCut-Tutorial.zip](https://github.com/ebobocea/SimpleCut/releases/download/tutorial/SimpleCut-Tutorial.zip). Keep the whole folder together, because the projects need the Files folder beside them.
 
 ## Build it yourself
 
