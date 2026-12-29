@@ -52,7 +52,15 @@ actor SourceCache {
 }
 
 enum Importer {
-    static func item(for url: URL) async throws -> MediaItem {
+    /// A moving GIF becomes a video, kept in `converted`, unless `asPicture` asks for its first frame.
+    static func item(for url: URL, asPicture: Bool = false, converted: URL = AnimatedGIF.usualFolder) async throws -> MediaItem {
+        if !asPicture, let moving = AnimatedGIF.source(url) {
+            do {
+                var item = try await item(for: try await AnimatedGIF.video(for: url, moving, in: converted))
+                item.name = url.lastPathComponent        // the name people know
+                return item
+            } catch { throw SimpleCutError("The moving GIF “\(url.lastPathComponent)” could not be turned into a video.\n\(error.localizedDescription)") }
+        }
         let bookmark = try? url.bookmarkData()
         let name = url.lastPathComponent
         let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType

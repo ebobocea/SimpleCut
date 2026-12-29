@@ -531,10 +531,13 @@ final class AppModel: ObservableObject {
         var problems: [String] = []
         let number = libraryNumber
         for url in urls where url.isFileURL {
-            if let known = library.first(where: { $0.path == url.path }) { items.append(known); continue }
+            // A GIF from an earlier version may be here as a still picture; importing it again brings in the moving one.
+            if let known = library.first(where: { $0.path == url.path }), known.kind != .picture || AnimatedGIF.source(url) == nil { items.append(known); continue }
             do {
                 let item = try await Importer.item(for: url)
                 guard number == libraryNumber else { return [] }      // another project was opened meanwhile
+                // The same GIF always leads to the same video.
+                if let known = library.first(where: { $0.path == item.path }) { items.append(known); continue }
                 library.append(item)
                 items.append(item)
             } catch { problems.append(error.localizedDescription) }
@@ -562,7 +565,8 @@ final class AppModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
             do {
-                var found = try await Importer.item(for: url)
+                // A clip that has always been a still picture stays one.
+                var found = try await Importer.item(for: url, asPicture: item.kind == .picture)
                 guard found.kind == item.kind, found.duration >= item.duration - 0.1 else {
                     throw SimpleCutError("“\(found.name)” is a different type or shorter than the original.")
                 }

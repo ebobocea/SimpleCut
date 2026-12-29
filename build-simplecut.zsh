@@ -359,6 +359,154 @@ struct AdjustPanel: View {
     }
 }
 SIMPLECUT_END
+cat > "$WORK/src/AnimatedGIF.swift" <<'SIMPLECUT_END'
+import AVFoundation
+import CryptoKit
+import ImageIO
+import UniformTypeIdentifiers
+import VideoToolbox
+
+/// Turns a moving GIF into a video when it is imported, because the timeline can only play videos.
+/// The video is kept in SimpleCut's own folder, so saved projects find it again. Its name includes a mark made from
+/// the contents of the GIF: the same GIF is converted only once, and different ones never overwrite each other.
+enum AnimatedGIF {
+    static let shortest = 300                 // hundredths of a second; shorter GIFs are repeated until they last this long
+    static let folderName = "Converted GIFs"
+    static var usualFolder: URL { Storage.standard.folder.appendingPathComponent(folderName) }
+
+    /// The GIF at a place, if it has more than one frame. Goes by what the file is, not by its name.
+    static func source(_ url: URL) -> CGImageSource? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetType(source) as String? == UTType.gif.identifier, CGImageSourceGetCount(source) > 1 else { return nil }
+        return source
+    }
+
+    /// How long each frame stays, in hundredths of a second, which is how GIFs store it.
+    /// Web browsers show frames that ask for 0 or 1 for 10 instead, and GIFs are made to look right there.
+    static func delays(_ source: CGImageSource) -> [Int] {
+        (0..<CGImageSourceGetCount(source)).map { i in
+            let facts = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any], gif = facts?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+            let seconds = gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double ?? gif?[kCGImagePropertyGIFDelayTime] as? Double ?? 0
+            let delay = Int((seconds * 100).rounded())
+            return delay <= 1 ? 10 : delay
+        }
+    }
+
+    /// Always whole repeats, so that it ends where it began.
+    static func repeats(_ length: Int) -> Int { max(1, (shortest + length - 1) / max(1, length)) }
+
+    /// Video needs even sides, and encoders refuse very small or very large pictures.
+    /// Small ones are enlarged by a whole number, which keeps their pixels sharp.
+    static func videoSize(_ width: Int, _ height: Int) -> (width: Int, height: Int, scale: Double) {
+        var scale = 1.0
+        if width < 128 || height < 72 {
+            let wanted = max((127 + width) / width, (71 + height) / height)
+            scale = Double(max(1, min(wanted, 4096 / max(width, height))))
+        }
+        scale = min(scale, 4096 / Double(max(width, height)), 2304 / Double(min(width, height)))
+        func even(_ side: Int) -> Int { max(2, (Int((Double(side) * scale).rounded()) + 1) / 2 * 2) }
+        return (even(width), even(height), scale)
+    }
+
+    /// The video for a GIF, made now unless it already exists.
+    static func video(for url: URL, _ source: CGImageSource, in folder: URL) async throws -> URL {
+        let mark = SHA256.hash(data: try Data(contentsOf: url, options: .mappedIfSafe)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        let name = String(url.deletingPathExtension().lastPathComponent.prefix(80))
+        let target = folder.appendingPathComponent("\(name) \(mark).mov"), manager = FileManager.default
+        if manager.fileExists(atPath: target.path) {
+            if let tracks = try? await AVURLAsset(url: target).loadTracks(withMediaType: .video), !tracks.isEmpty { return target }
+            try manager.removeItem(at: target)       // damaged, so make it again
+        }
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Written under another name first, so that a half-made video is never taken for a finished one.
+        let temporary = folder.appendingPathComponent(".\(UUID().uuidString).mov")
+        defer { try? manager.removeItem(at: temporary) }
+        try await write(source, to: temporary)
+        if !manager.fileExists(atPath: target.path) { try manager.moveItem(at: temporary, to: target) }
+        return target
+    }
+
+    private static func write(_ source: CGImageSource, to url: URL) async throws {
+        let delays = delays(source), length = delays.reduce(0, +)
+        guard let first = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw SimpleCutError("Its first frame could not be read.") }
+        let size = videoSize(first.width, first.height), area = CGRect(x: 0, y: 0, width: (Double(first.width) * size.scale).rounded(), height: (Double(first.height) * size.scale).rounded())
+        let rate = Double(size.width * size.height) * min(30, Double(delays.count * 100) / Double(length)) * 0.4
+
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: size.width, AVVideoHeightKey: size.height,
+            AVVideoColorPropertiesKey: [AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                                        AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                                        AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2],
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: Int(min(40_000_000, max(2_000_000, rate))), AVVideoAllowFrameReorderingKey: false,
+                AVVideoMaxKeyFrameIntervalDurationKey: 1, AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel]])
+        input.expectsMediaDataInRealTime = false
+        input.mediaTimeScale = 600         // holds hundredths of a second exactly
+        writer.movieTimeScale = 600
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+            kCVPixelBufferWidthKey as String: size.width, kCVPixelBufferHeightKey as String: size.height])
+        guard writer.canAdd(input) else { throw SimpleCutError("macOS cannot make a video of this size.") }
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? SimpleCutError("Video could not be written.") }
+        writer.startSession(atSourceTime: .zero)
+        do {
+            var time = 0
+            for _ in 0..<repeats(length) {
+                for (i, delay) in delays.enumerated() {
+                    while !input.isReadyForMoreMediaData {
+                        guard writer.status == .writing else { throw writer.error ?? SimpleCutError("Video could not be written.") }
+                        try await Task.sleep(nanoseconds: 2_000_000)
+                    }
+                    try autoreleasepool {
+                        guard let pool = adaptor.pixelBufferPool, let frame = CGImageSourceCreateImageAtIndex(source, i, nil) else {
+                            throw SimpleCutError("Frame \(i + 1) could not be read.")
+                        }
+                        var made: CVPixelBuffer?
+                        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &made)
+                        guard let buffer = made else { throw SimpleCutError("There was not enough memory to write video.") }
+                        try draw(frame, in: area, into: buffer, sharp: size.scale > 1)
+                        guard adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(time), timescale: 100)) else {
+                            throw writer.error ?? SimpleCutError("Video could not be written.")
+                        }
+                    }
+                    time += delay
+                }
+            }
+            input.markAsFinished()
+            // Gives the last frame its full time.
+            writer.endSession(atSourceTime: CMTime(value: CMTimeValue(time), timescale: 100))
+        } catch {
+            if writer.status == .writing { writer.cancelWriting() }
+            throw error
+        }
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? SimpleCutError("Video could not be written.") }
+    }
+
+    /// Draws a frame over white. Where the sides had to be made even, the last row and column are repeated.
+    private static func draw(_ frame: CGImage, in area: CGRect, into buffer: CVPixelBuffer, sharp: Bool) throws {
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer), row = CVPixelBufferGetBytesPerRow(buffer)
+        guard let base = CVPixelBufferGetBaseAddress(buffer),
+              let canvas = CGContext(data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: row, space: Renderer.space, bitmapInfo: Renderer.layout) else {
+            throw SimpleCutError("There was not enough memory to draw a frame.")
+        }
+        canvas.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        canvas.interpolationQuality = sharp ? .none : .high
+        // The spare row is at the bottom, so the picture starts above it.
+        canvas.draw(frame, in: area.offsetBy(dx: 0, dy: CGFloat(height) - area.height))
+        canvas.flush()
+        if Int(area.width) < width {
+            for y in 0..<height { memcpy(base + y * row + (width - 1) * 4, base + y * row + (width - 2) * 4, 4) }
+        }
+        if Int(area.height) < height { memcpy(base + (height - 1) * row, base + (height - 2) * row, width * 4) }
+    }
+}
+SIMPLECUT_END
 cat > "$WORK/src/AppModel.swift" <<'SIMPLECUT_END'
 import AVFoundation
 import AppKit
@@ -893,10 +1041,13 @@ final class AppModel: ObservableObject {
         var problems: [String] = []
         let number = libraryNumber
         for url in urls where url.isFileURL {
-            if let known = library.first(where: { $0.path == url.path }) { items.append(known); continue }
+            // A GIF from an earlier version may be here as a still picture; importing it again brings in the moving one.
+            if let known = library.first(where: { $0.path == url.path }), known.kind != .picture || AnimatedGIF.source(url) == nil { items.append(known); continue }
             do {
                 let item = try await Importer.item(for: url)
                 guard number == libraryNumber else { return [] }      // another project was opened meanwhile
+                // The same GIF always leads to the same video.
+                if let known = library.first(where: { $0.path == item.path }) { items.append(known); continue }
                 library.append(item)
                 items.append(item)
             } catch { problems.append(error.localizedDescription) }
@@ -924,7 +1075,8 @@ final class AppModel: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
             do {
-                var found = try await Importer.item(for: url)
+                // A clip that has always been a still picture stays one.
+                var found = try await Importer.item(for: url, asPicture: item.kind == .picture)
                 guard found.kind == item.kind, found.duration >= item.duration - 0.1 else {
                     throw SimpleCutError("“\(found.name)” is a different type or shorter than the original.")
                 }
@@ -2681,7 +2833,15 @@ actor SourceCache {
 }
 
 enum Importer {
-    static func item(for url: URL) async throws -> MediaItem {
+    /// A moving GIF becomes a video, kept in `converted`, unless `asPicture` asks for its first frame.
+    static func item(for url: URL, asPicture: Bool = false, converted: URL = AnimatedGIF.usualFolder) async throws -> MediaItem {
+        if !asPicture, let moving = AnimatedGIF.source(url) {
+            do {
+                var item = try await item(for: try await AnimatedGIF.video(for: url, moving, in: converted))
+                item.name = url.lastPathComponent        // the name people know
+                return item
+            } catch { throw SimpleCutError("The moving GIF “\(url.lastPathComponent)” could not be turned into a video.\n\(error.localizedDescription)") }
+        }
         let bookmark = try? url.bookmarkData()
         let name = url.lastPathComponent
         let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType
@@ -6263,6 +6423,7 @@ enum SelfTest {
                 library()
                 marking()
                 try await checkDetails(folder.appendingPathComponent("details"))
+                try await checkGIFs(folder.appendingPathComponent("gifs"))
             }
             if wants("formats") { try await checkFormats(folder.appendingPathComponent("formats")) }
             let graphics = wants("graphics") ? await GraphicsCheck.runSeparately() : .failed
@@ -7012,6 +7173,159 @@ enum SelfTest {
         for _ in 0..<2 { project.insertMain(project.newClip(for: film), at: 0) }
         let twin = MediaItem(name: "a", path: "/a", kind: .video)      // the same file, entered separately
         check(project.uses(of: film) == 2 && project.uses(of: twin) == 2 && project.uses(of: song) == 0, "The Info tab counts how often a file is used")
+    }
+
+    private struct GIFFrame {
+        var rect: (x: Int, y: Int, width: Int, height: Int)
+        var delay: Int                // hundredths of a second
+        var disposal = 1              // 1 leaves it for the next frame to draw on, 2 rubs it out
+        var colour: (Int, Int) -> UInt8
+    }
+
+    /// Writes a GIF by hand, so that partial and see-through frames are exactly as wanted.
+    /// Colours: 0 see-through, 1 red, 2 green, 3 blue, 4 black.
+    private static func writeGIF(_ url: URL, _ width: Int, _ height: Int, _ frames: [GIFFrame]) throws {
+        func short(_ n: Int) -> [UInt8] { [UInt8(n & 255), UInt8(n >> 8 & 255)] }
+        var out: [UInt8] = Array("GIF89a".utf8) + short(width) + short(height) + [0xF7, 0, 0]
+        let colours: [[UInt8]] = [[255, 0, 255], [220, 40, 40], [40, 200, 40], [40, 40, 220], [0, 0, 0]]
+        for i in 0..<256 { out += i < colours.count ? colours[i] : [0, 0, 0] }
+        for frame in frames {
+            out += [0x21, 0xF9, 4, UInt8(frame.disposal << 2 | 1)] + short(frame.delay) + [0, 0]
+            out += [0x2C] + short(frame.rect.x) + short(frame.rect.y) + short(frame.rect.width) + short(frame.rect.height) + [0, 8]
+            // Nine-bit codes, starting afresh often enough that they never need to grow.
+            var bits = 0, held = 0, data: [UInt8] = []
+            func put(_ code: Int) {
+                held |= code << bits; bits += 9
+                while bits >= 8 { data.append(UInt8(held & 255)); held >>= 8; bits -= 8 }
+            }
+            for i in 0..<(frame.rect.width * frame.rect.height) {
+                if i % 200 == 0 { put(256) }
+                put(Int(frame.colour(i % frame.rect.width, i / frame.rect.width)))
+            }
+            put(257)
+            if bits > 0 { data.append(UInt8(held & 255)) }
+            for start in stride(from: 0, to: data.count, by: 255) {
+                let piece = data[start..<min(start + 255, data.count)]
+                out += [UInt8(piece.count)] + piece
+            }
+            out.append(0)
+        }
+        try Data(out + [0x3B]).write(to: url)
+    }
+
+    /// When each frame of a video begins, in seconds.
+    private static func frameTimes(_ url: URL) async throws -> [Double] {
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { return [] }
+        let reader = try AVAssetReader(asset: asset), output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        reader.add(output)
+        reader.startReading()
+        var times: [Double] = []
+        while let sample = output.copyNextSampleBuffer() {
+            if CMSampleBufferGetNumSamples(sample) > 0 { times.append(CMSampleBufferGetPresentationTimeStamp(sample).seconds) }
+        }
+        return times.sorted()
+    }
+
+    private static func checkGIFs(_ folder: URL) async throws {
+        let manager = FileManager.default, store = folder.appendingPathComponent("Converted")
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        func movies(_ folder: URL) -> [String] { ((try? manager.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0 != ".DS_Store" } }
+        func near(_ a: [Int], _ b: [Int]) -> Bool { zip(a, b).allSatisfy { abs($0 - $1) <= 12 } }
+        let red = [220, 40, 40], green = [40, 200, 40], blue = [40, 40, 220], white = [255, 255, 255]
+        let whole = (x: 0, y: 0, width: 160, height: 120)
+
+        // Red with a see-through right half; then only a green square; then a blue one that is rubbed out before the fourth frame.
+        let uneven = file("Pisică.gif")
+        try writeGIF(uneven, 160, 120, [
+            GIFFrame(rect: whole, delay: 5) { x, _ in x < 80 ? 1 : 0 },
+            GIFFrame(rect: (100, 20, 40, 40), delay: 20) { _, _ in 2 },
+            GIFFrame(rect: (20, 60, 40, 40), delay: 50, disposal: 2) { _, _ in 3 },
+            GIFFrame(rect: (150, 110, 10, 10), delay: 40) { _, _ in 4 }])
+        let item = try await Importer.item(for: uneven, converted: store)
+        check(item.kind == .video && item.name == "Pisică.gif" && item.path.hasPrefix(store.path) && !item.hasAudio && abs(item.duration - 3.45) < 0.005,
+              "A moving GIF is imported as a video of whole repeats, at least 3 seconds long", "\(item.kind) \(item.duration)")
+        var codec: CMVideoCodecType?
+        if let track = try await AVURLAsset(url: item.url).loadTracks(withMediaType: .video).first { codec = try await HEVCCheck.codec(of: track) }
+        check(codec == ExportCodec.h264.type, "The video is H.264")
+        let wanted = (0..<3).flatMap { turn in [0, 5, 25, 75].map { Double(turn * 115 + $0) / 100 } }, times = try await frameTimes(item.url)
+        check(times.count == wanted.count && zip(times, wanted).allSatisfy { abs($0 - $1) < 0.001 }, "Every frame keeps its own time", "\(times)")
+
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: item.url))
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        // Frame takes the time as a frame number, so at 100 a second it is hundredths of a second.
+        let one = try await Frame(generator, 2, fps: 100), two = try await Frame(generator, 15, fps: 100), three = try await Frame(generator, 50, fps: 100),
+            four = try await Frame(generator, 90, fps: 100), again = try await Frame(generator, 115 + 50, fps: 100)
+        check(near(one.at(0.25, 0.3), red) && near(one.at(0.75, 0.3), white), "White is put behind see-through parts", "\(one.at(0.25, 0.3)) \(one.at(0.75, 0.3))")
+        check(near(two.at(0.75, 0.33), green) && near(two.at(0.25, 0.3), red) && near(two.at(0.7, 0.8), white), "Frames that change only a part are completed", "\(two.at(0.75, 0.33)) \(two.at(0.25, 0.3))")
+        check(near(three.at(0.25, 0.66), blue) && near(three.at(0.75, 0.33), green) && near(four.at(0.25, 0.66), white) && near(four.at(0.25, 0.2), red) && near(again.at(0.25, 0.66), blue),
+              "Parts that are rubbed out show white again, in every repeat", "\(three.at(0.25, 0.66)) \(four.at(0.25, 0.66))")
+
+        // The same through the timeline, which is what is played and exported.
+        var project = Project()
+        project.fps = 25
+        project.remember(item)
+        project.insertMain(project.newClip(for: item), at: 0)
+        let built = try await preview(project), early = try await Frame(built, 0), later = try await Frame(built, 3), late = try await Frame(built, 12)
+        func inside(_ frame: Frame, _ x: Double, _ y: Double) -> [Int] { frame.at(0.125 + x * 0.75, y) }     // 4:3 inside 16:9
+        check(project.total == 86 && near(inside(early, 0.75, 0.33), white) && near(inside(later, 0.75, 0.33), green) && near(inside(late, 0.25, 0.66), blue),
+              "A moving GIF plays correctly on the timeline", "\(project.total) \(inside(early, 0.75, 0.33)) \(inside(later, 0.75, 0.33)) \(inside(late, 0.25, 0.66))")
+
+        let plain = { (colour: UInt8) in { (_: Int, _: Int) -> UInt8 in colour } }
+        try writeGIF(file("fast.gif"), 160, 120, [GIFFrame(rect: whole, delay: 0, colour: plain(1)), GIFFrame(rect: whole, delay: 1, colour: plain(2)), GIFFrame(rect: whole, delay: 2, colour: plain(3))])
+        try writeGIF(file("long.gif"), 160, 120, [GIFFrame(rect: whole, delay: 210, colour: plain(1)), GIFFrame(rect: whole, delay: 195, colour: plain(2))])
+        try writeGIF(file("three.gif"), 160, 120, [GIFFrame(rect: whole, delay: 150, colour: plain(1)), GIFFrame(rect: whole, delay: 150, colour: plain(2))])
+        let fast = try await Importer.item(for: file("fast.gif"), converted: store), long = try await Importer.item(for: file("long.gif"), converted: store),
+            three3 = try await Importer.item(for: file("three.gif"), converted: store)
+        let fastTimes = try await frameTimes(fast.url).prefix(4), longTimes = try await frameTimes(long.url)
+        check(zip(fastTimes, [0, 0.1, 0.2, 0.22]).allSatisfy { abs($0 - $1) < 0.001 } && abs(fast.duration - 3.08) < 0.005, "Frames without a time last as long as in a web browser", "\(Array(fastTimes)) \(fast.duration)")
+        check(longTimes == [0, 2.1] && abs(long.duration - 4.05) < 0.005 && abs(three3.duration - 3) < 0.005, "GIFs of 3 seconds or more are not repeated", "\(longTimes) \(long.duration) \(three3.duration)")
+
+        try writeGIF(file("still.gif"), 160, 120, [GIFFrame(rect: whole, delay: 10, colour: plain(1))])
+        let count = movies(store).count, still = try await Importer.item(for: file("still.gif"), converted: store), asked = try await Importer.item(for: uneven, asPicture: true, converted: store)
+        check(still.kind == .picture && still.path == file("still.gif").path && asked.kind == .picture && movies(store).count == count, "A GIF with one frame stays a picture")
+
+        for (width, height) in [(1, 1), (16, 16), (161, 121), (333, 20)] {
+            let small = file("size \(width)x\(height).gif"), all = (x: 0, y: 0, width: width, height: height)
+            try writeGIF(small, width, height, [GIFFrame(rect: all, delay: 50, colour: plain(2)), GIFFrame(rect: all, delay: 50, colour: plain(3))])
+            let made = try await Importer.item(for: small, converted: store)
+            let maker = AVAssetImageGenerator(asset: AVURLAsset(url: made.url)), picture = try await Frame(maker, 10, fps: 100)
+            let size = try await SourceCache.shared.info(made.url).size, ratio = Double(size.width / size.height) / (Double(width) / Double(height))
+            check(abs(made.duration - 3) < 0.005 && abs(ratio - 1) < 0.02 && [(0.0, 0.0), (0.9999, 0.0), (0.0, 0.9999), (0.9999, 0.9999)].allSatisfy { near(picture.at($0.0, $0.1), green) },
+                  "A GIF of \(width) × \(height) keeps its shape, with clean edges", "\(size) \(picture.at(0.9999, 0.9999))")
+        }
+
+        // Converted once, however often it is imported, and even if it has been renamed.
+        let before = movies(store).count
+        try manager.copyItem(at: uneven, to: Self.file("copie/Pisică.gif", in: folder))
+        let second = try await Importer.item(for: Self.file("copie/Pisică.gif", in: folder), converted: store)
+        check(second.path == item.path && movies(store).count == before && movies(store).allSatisfy { !$0.hasPrefix(".") }, "The same GIF is converted only once", "\(movies(store))")
+        // A damaged video is made again.
+        let other = folder.appendingPathComponent("Other")
+        try manager.createDirectory(at: other, withIntermediateDirectories: true)
+        try Data([1, 2, 3]).write(to: other.appendingPathComponent(item.url.lastPathComponent))
+        let mended = try await Importer.item(for: uneven, converted: other)
+        check(abs(mended.duration - 3.45) < 0.005 && movies(other).count == 1, "A damaged video is made again")
+
+        // Neither saved projects nor Save with All Files need the GIF any more.
+        try manager.removeItem(at: uneven)
+        let storage = Storage(folder: folder.appendingPathComponent("Support")), saved = folder.appendingPathComponent("Cu GIF.simplecut")
+        try storage.saveProject(project, to: saved)
+        let opened = try storage.loadProject(saved)
+        check(opened == project && opened.media.allSatisfy { !$0.isMissing }, "A saved project keeps its moving GIF without the original")
+        let moved = try storage.loadProject(try Collector.collect(project, named: "Cu GIF", into: folder.appendingPathComponent("Cu GIF"), storage: storage))
+        try manager.removeItem(at: store)
+        let copy = moved.media.first
+        let copied = copy != nil ? try await frameTimes(copy!.url).count : 0
+        check(copy?.isMissing == false && copy?.path.hasPrefix(folder.appendingPathComponent("Cu GIF/Files").path) == true && copied == 12, "Save with All Files includes the converted video", "\(copy?.path ?? "none")")
+    }
+
+    private static func file(_ path: String, in folder: URL) throws -> URL {
+        let url = folder.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return url
     }
 
     private static func marking() {
@@ -11443,8 +11757,8 @@ cat > "$NEW/Contents/Info.plist" <<'SIMPLECUT_END'
   <key>CFBundleExecutable</key><string>SimpleCut</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.5</string>
-  <key>CFBundleVersion</key><string>22</string>
+  <key>CFBundleShortVersionString</key><string>1.6</string>
+  <key>CFBundleVersion</key><string>23</string>
   <key>CFBundleDevelopmentRegion</key><string>en-GB</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
