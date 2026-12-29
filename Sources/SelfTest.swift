@@ -472,6 +472,15 @@ enum SelfTest {
               "The folder opens on another Mac without the originals", "\(contents)")
         _ = file
 
+        // A file that only waits in the library is copied too; one that is gone does not stand in the way.
+        var waiting = Project()
+        let spare = try write("F/rezervă.png", "six")
+        waiting.library = [MediaItem(name: "rezervă.png", path: spare.path, kind: .picture), MediaItem(name: "lost", path: "/lost.mov", kind: .video)]
+        let shelf = folder.appendingPathComponent("Raft")
+        var kept = try storage.loadProject(try Collector.collect(waiting, named: "Raft", into: shelf, storage: storage))
+        let shown = kept.takeLibrary()
+        check(shown.count == 2 && shown[0].path.hasPrefix(shelf.path) && !shown[0].isMissing && shown[1].isMissing, "Files waiting in the library are copied as well", "\(shown.map(\.path))")
+
         // Adding a file later and saving again copies only the new one.
         var more = opened
         let extra = try write("D/nou.png", "four")
@@ -632,6 +641,27 @@ enum SelfTest {
             check(loadFailed && saveFailed && (try? Data(contentsOf: url)) == Data(text.utf8),
                   "\(url.lastPathComponent) is refused and never overwritten")
         }
+        // A project keeps its whole library, whether the files are used or not.
+        let here = folder.appendingPathComponent("here.mov")
+        try Data([1]).write(to: here)
+        let used = MediaItem(name: "here", path: here.path, kind: .video, duration: 4, fps: 25), idle = MediaItem(name: "idle", path: here.path + "2", kind: .audio, duration: 3),
+            gone = MediaItem(name: "gone", path: "/gone.mov", kind: .video, duration: 4, fps: 25)
+        var full = Project()
+        [used, gone].forEach { full.remember($0); full.insertMain(full.newClip(for: $0), at: 0) }
+        var whole = full
+        whole.library = [used, idle]
+        let shelf = folder.appendingPathComponent("Shelf.simplecut")
+        try storage.saveProject(whole, to: shelf)
+        var opened = try storage.loadProject(shelf)
+        let taken = opened.takeLibrary()
+        check(taken.map(\.name) == ["here", "idle", "gone"] && opened.library == nil && opened == full, "A project is saved with its own library, and missing files can be found again",
+              "\(taken.map(\.name))")
+        var bare = Project()
+        bare.library = []
+        try storage.saveProject(bare, to: shelf)
+        var emptied = try storage.loadProject(shelf), older = full
+        older.remember(MediaItem(name: "again", path: here.path, kind: .video))
+        check(emptied.takeLibrary().isEmpty && older.takeLibrary().map(\.name) == ["here", "gone"], "An empty library stays empty, and older projects list each file they use once")
         var recents: [RecentProject] = []
         func recent(_ name: String, picture: Data? = nil) -> RecentProject {
             RecentProject(path: folder.appendingPathComponent(name).path, date: Date(), seconds: 90, clips: 3, picture: picture)

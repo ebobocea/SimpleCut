@@ -186,6 +186,7 @@ final class FilePreview: ObservableObject {
         marks[item.path, default: Marks()].setEnd(Double(frame) / Double(fps))
         if isPlaying { move(to: endFrame) }
     }
+    func forgetMarks() { marks = [:] }
     func clearMarks() { if let item { marks[item.path] = nil } }
 }
 

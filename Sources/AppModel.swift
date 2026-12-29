@@ -109,6 +109,8 @@ final class AppModel: ObservableObject {
     private var started = false
     private var hasStartedPlaying = false
     private var savedProject: Project? = Project()     // nil when the project has never matched a file
+    private var savedLibrary: [MediaItem] = []
+    private var libraryNumber = 0                      // goes up when another project brings its own library
     var showStill: (CGImage?) -> Void = { _ in }
 
     var projectName: String { fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled" }
@@ -135,6 +137,7 @@ final class AppModel: ObservableObject {
         var problems: [String] = []
         do { library = try storage.loadLibrary() ?? [] } catch { problems.append(error.localizedDescription) }
         for i in library.indices { library[i].refreshLocation() }
+        savedLibrary = library
         // A project opened from Finder may already be loaded by now.
         if project.isEmpty && fileURL == nil {
             do {
@@ -206,11 +209,23 @@ final class AppModel: ObservableObject {
         replaceProject(with: copy, delay: key == nil ? 0 : 0.25)
     }
 
+    /// Anything on the timeline or in the library.
+    var hasWork: Bool { !project.isEmpty || !library.isEmpty }
+
+    private func noteChanges() { hasUnsavedChanges = project != savedProject || library != savedLibrary }
+
+    /// The project as it is written to a file, with its library.
+    var wholeProject: Project {
+        var whole = project
+        whole.library = library
+        return whole
+    }
+
     private func replaceProject(with new: Project, delay: Double = 0) {
         // Markers change nothing that is seen or heard, so they can be set while playing without a hitch.
         if new.withoutMarkers == project.withoutMarkers {
             project = new
-            hasUnsavedChanges = project != savedProject
+            noteChanges()
             scheduleAutosave()
             return
         }
@@ -218,7 +233,7 @@ final class AppModel: ObservableObject {
         let onlyLoudness = new.withoutLoudness == project.withoutLoudness
         if !onlyLoudness { pause() }
         project = new
-        hasUnsavedChanges = project != savedProject
+        noteChanges()
         selected = selected.filter { project.clip($0) != nil }
         transport.playhead = min(transport.playhead, project.total)
         rebuild(after: delay, onlyLoudness: onlyLoudness)
@@ -514,10 +529,12 @@ final class AppModel: ObservableObject {
         defer { isImporting = false }
         var items: [MediaItem] = []
         var problems: [String] = []
+        let number = libraryNumber
         for url in urls where url.isFileURL {
             if let known = library.first(where: { $0.path == url.path }) { items.append(known); continue }
             do {
                 let item = try await Importer.item(for: url)
+                guard number == libraryNumber else { return [] }      // another project was opened meanwhile
                 library.append(item)
                 items.append(item)
             } catch { problems.append(error.localizedDescription) }
@@ -562,6 +579,8 @@ final class AppModel: ObservableObject {
         do { try storage.saveLibrary(library) } catch {
             errorMessage = "The library could not be saved.\n\(error.localizedDescription)"
         }
+        noteChanges()
+        scheduleAutosave()
     }
 
     /// `track` nil means the natural place: the main track for pictures and video, the first audio track for sound.
@@ -732,8 +751,8 @@ final class AppModel: ObservableObject {
         guard started, !recoveryBlocked else { return }
         do {
             try storage.saveRecovery(Recovery(project: project, filePath: fileURL?.path, hasUnsavedChanges: hasUnsavedChanges))
-            if hasUnsavedChanges, !project.isEmpty, Date().timeIntervalSince(lastWorkingBackup) > 300 {
-                try storage.backUpWorkingCopy(project, name: projectName)
+            if hasUnsavedChanges, hasWork, Date().timeIntervalSince(lastWorkingBackup) > 300 {
+                try storage.backUpWorkingCopy(wholeProject, name: projectName)
                 lastWorkingBackup = Date()
             }
         } catch { errorMessage = "Autosave failed.\n\(error.localizedDescription)" }
@@ -741,7 +760,7 @@ final class AppModel: ObservableObject {
 
     /// Asks about unsaved work. Returns false if the user cancels or saving fails.
     private func mayReplaceProject() -> Bool {
-        guard hasUnsavedChanges, !project.isEmpty else { return true }
+        guard hasUnsavedChanges, hasWork else { return true }
         let alert = NSAlert()
         alert.messageText = "Save changes to “\(projectName)”?"
         alert.informativeText = "Your changes will be lost if you don’t save them."
@@ -755,9 +774,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Every project has its own library, so opening one replaces both.
     private func show(_ new: Project, url: URL?, unsaved: Bool) {
+        var new = new
         pause()
         backToTimeline()
+        preview.forgetMarks()
+        librarySelection = []
+        libraryAnchor = nil
+        libraryFilter = .all
+        infoItem = nil
+        library = new.takeLibrary()
+        libraryNumber += 1
+        savedLibrary = library
         hasChosenRate = false
         project = new
         fileURL = url
@@ -770,6 +799,7 @@ final class AppModel: ObservableObject {
         lastWorkingBackup = .distantPast
         rebuild()
         fitRequest += 1
+        do { try storage.saveLibrary(library) } catch { errorMessage = "The library could not be saved.\n\(error.localizedDescription)" }
         autosaveNow()
     }
 
@@ -794,8 +824,6 @@ final class AppModel: ObservableObject {
             let backup = storage.isBackup(url)
             show(loaded, url: backup ? nil : url, unsaved: backup)
             if !backup { noteRecent(url) }
-            for item in loaded.media where !library.contains(where: { $0.path == item.path }) { library.append(item) }
-            saveLibrary()
             let missing = loaded.media.filter(\.isMissing).map(\.name)
             if !missing.isEmpty {
                 errorMessage = "These files could not be found:\n\(missing.joined(separator: "\n"))\n\nTheir clips are kept. Right-click them in the library and choose Find File."
@@ -820,10 +848,11 @@ final class AppModel: ObservableObject {
 
     private func write(to url: URL) -> Bool {
         do {
-            try storage.saveProject(project, to: url)
+            try storage.saveProject(wholeProject, to: url)
             fileURL = url
             hasUnsavedChanges = false
             savedProject = project
+            savedLibrary = library
             autosaveNow()
             noteRecent(url)
             return true

@@ -10,11 +10,11 @@ struct StartView: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 96, height: 96).accessibilityHidden(true)
                 Text("SimpleCut").font(.system(size: 30, weight: .bold))
                 Spacer().frame(height: 8)
-                if !model.project.isEmpty {
+                if model.hasWork {
                     button("Continue Editing", model.hasUnsavedChanges ? "\(model.projectName), with unsaved changes" : model.projectName,
                            "play.fill", main: true) { model.showsStart = false }
                 }
-                button("New Project", "Start with an empty timeline", "plus", main: model.project.isEmpty) { model.newProject() }
+                button("New Project", "Start with an empty timeline and library", "plus", main: !model.hasWork) { model.newProject() }
                 button("Open Project…", "Find a project on this Mac", "folder") { model.openProject() }
                 Spacer()
                 Toggle("Show this when SimpleCut opens", isOn: $model.startsWithStart).font(.callout).foregroundColor(.secondary)

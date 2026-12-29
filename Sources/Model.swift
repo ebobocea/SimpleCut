@@ -239,6 +239,8 @@ struct Project: Codable, Equatable {
     var audio: [[Clip]] = Array(repeating: [], count: Project.audioTrackCount)
     var media: [MediaItem] = []
     var markers: [Int] = []       // frames on the timeline, in order
+    /// The files in the library, used or not. Only in saved projects: while editing, `AppModel` keeps them, so that undo leaves them alone.
+    var library: [MediaItem]?
 
     init() {}
 
@@ -258,7 +260,18 @@ struct Project: Codable, Equatable {
         format = Project.currentFormat      // saved in today’s format from now on
         while audio.count < Project.audioTrackCount { audio.append([]) }
         media = try c.decode([MediaItem].self, forKey: .media)
+        library = try c.decodeIfPresent([MediaItem].self, forKey: .library)
         markers = (try c.decodeIfPresent([Int].self, forKey: .markers) ?? []).filter { $0 >= 0 }.sorted()
+    }
+
+    /// Takes the library out of a project that was just opened. Projects from before 1.5 have only the files they use.
+    /// A missing file is always listed, because that is where it can be found again.
+    mutating func takeLibrary() -> [MediaItem] {
+        defer { library = nil }
+        guard let library else {
+            return media.enumerated().filter { i, item in !media[..<i].contains { $0.path == item.path } }.map(\.element)
+        }
+        return library + media.filter { item in item.isMissing && !library.contains { $0.id == item.id || $0.path == item.path } }
     }
 
     /// The oldest format that can hold this project, so that earlier versions of SimpleCut can open it whenever possible.

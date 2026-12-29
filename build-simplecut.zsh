@@ -471,6 +471,8 @@ final class AppModel: ObservableObject {
     private var started = false
     private var hasStartedPlaying = false
     private var savedProject: Project? = Project()     // nil when the project has never matched a file
+    private var savedLibrary: [MediaItem] = []
+    private var libraryNumber = 0                      // goes up when another project brings its own library
     var showStill: (CGImage?) -> Void = { _ in }
 
     var projectName: String { fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled" }
@@ -497,6 +499,7 @@ final class AppModel: ObservableObject {
         var problems: [String] = []
         do { library = try storage.loadLibrary() ?? [] } catch { problems.append(error.localizedDescription) }
         for i in library.indices { library[i].refreshLocation() }
+        savedLibrary = library
         // A project opened from Finder may already be loaded by now.
         if project.isEmpty && fileURL == nil {
             do {
@@ -568,11 +571,23 @@ final class AppModel: ObservableObject {
         replaceProject(with: copy, delay: key == nil ? 0 : 0.25)
     }
 
+    /// Anything on the timeline or in the library.
+    var hasWork: Bool { !project.isEmpty || !library.isEmpty }
+
+    private func noteChanges() { hasUnsavedChanges = project != savedProject || library != savedLibrary }
+
+    /// The project as it is written to a file, with its library.
+    var wholeProject: Project {
+        var whole = project
+        whole.library = library
+        return whole
+    }
+
     private func replaceProject(with new: Project, delay: Double = 0) {
         // Markers change nothing that is seen or heard, so they can be set while playing without a hitch.
         if new.withoutMarkers == project.withoutMarkers {
             project = new
-            hasUnsavedChanges = project != savedProject
+            noteChanges()
             scheduleAutosave()
             return
         }
@@ -580,7 +595,7 @@ final class AppModel: ObservableObject {
         let onlyLoudness = new.withoutLoudness == project.withoutLoudness
         if !onlyLoudness { pause() }
         project = new
-        hasUnsavedChanges = project != savedProject
+        noteChanges()
         selected = selected.filter { project.clip($0) != nil }
         transport.playhead = min(transport.playhead, project.total)
         rebuild(after: delay, onlyLoudness: onlyLoudness)
@@ -876,10 +891,12 @@ final class AppModel: ObservableObject {
         defer { isImporting = false }
         var items: [MediaItem] = []
         var problems: [String] = []
+        let number = libraryNumber
         for url in urls where url.isFileURL {
             if let known = library.first(where: { $0.path == url.path }) { items.append(known); continue }
             do {
                 let item = try await Importer.item(for: url)
+                guard number == libraryNumber else { return [] }      // another project was opened meanwhile
                 library.append(item)
                 items.append(item)
             } catch { problems.append(error.localizedDescription) }
@@ -924,6 +941,8 @@ final class AppModel: ObservableObject {
         do { try storage.saveLibrary(library) } catch {
             errorMessage = "The library could not be saved.\n\(error.localizedDescription)"
         }
+        noteChanges()
+        scheduleAutosave()
     }
 
     /// `track` nil means the natural place: the main track for pictures and video, the first audio track for sound.
@@ -1094,8 +1113,8 @@ final class AppModel: ObservableObject {
         guard started, !recoveryBlocked else { return }
         do {
             try storage.saveRecovery(Recovery(project: project, filePath: fileURL?.path, hasUnsavedChanges: hasUnsavedChanges))
-            if hasUnsavedChanges, !project.isEmpty, Date().timeIntervalSince(lastWorkingBackup) > 300 {
-                try storage.backUpWorkingCopy(project, name: projectName)
+            if hasUnsavedChanges, hasWork, Date().timeIntervalSince(lastWorkingBackup) > 300 {
+                try storage.backUpWorkingCopy(wholeProject, name: projectName)
                 lastWorkingBackup = Date()
             }
         } catch { errorMessage = "Autosave failed.\n\(error.localizedDescription)" }
@@ -1103,7 +1122,7 @@ final class AppModel: ObservableObject {
 
     /// Asks about unsaved work. Returns false if the user cancels or saving fails.
     private func mayReplaceProject() -> Bool {
-        guard hasUnsavedChanges, !project.isEmpty else { return true }
+        guard hasUnsavedChanges, hasWork else { return true }
         let alert = NSAlert()
         alert.messageText = "Save changes to “\(projectName)”?"
         alert.informativeText = "Your changes will be lost if you don’t save them."
@@ -1117,9 +1136,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Every project has its own library, so opening one replaces both.
     private func show(_ new: Project, url: URL?, unsaved: Bool) {
+        var new = new
         pause()
         backToTimeline()
+        preview.forgetMarks()
+        librarySelection = []
+        libraryAnchor = nil
+        libraryFilter = .all
+        infoItem = nil
+        library = new.takeLibrary()
+        libraryNumber += 1
+        savedLibrary = library
         hasChosenRate = false
         project = new
         fileURL = url
@@ -1132,6 +1161,7 @@ final class AppModel: ObservableObject {
         lastWorkingBackup = .distantPast
         rebuild()
         fitRequest += 1
+        do { try storage.saveLibrary(library) } catch { errorMessage = "The library could not be saved.\n\(error.localizedDescription)" }
         autosaveNow()
     }
 
@@ -1156,8 +1186,6 @@ final class AppModel: ObservableObject {
             let backup = storage.isBackup(url)
             show(loaded, url: backup ? nil : url, unsaved: backup)
             if !backup { noteRecent(url) }
-            for item in loaded.media where !library.contains(where: { $0.path == item.path }) { library.append(item) }
-            saveLibrary()
             let missing = loaded.media.filter(\.isMissing).map(\.name)
             if !missing.isEmpty {
                 errorMessage = "These files could not be found:\n\(missing.joined(separator: "\n"))\n\nTheir clips are kept. Right-click them in the library and choose Find File."
@@ -1182,10 +1210,11 @@ final class AppModel: ObservableObject {
 
     private func write(to url: URL) -> Bool {
         do {
-            try storage.saveProject(project, to: url)
+            try storage.saveProject(wholeProject, to: url)
             fileURL = url
             hasUnsavedChanges = false
             savedProject = project
+            savedLibrary = library
             autosaveNow()
             noteRecent(url)
             return true
@@ -1425,7 +1454,9 @@ enum Collector {
 
         // One copy per file, however often it is used.
         var sources: [String] = []
-        for item in project.media where !sources.contains(item.path) && !isInside(item.path) { sources.append(item.path) }
+        // Files that only wait in the library come along too, unless they are gone.
+        let waiting = (project.library ?? []).filter { !$0.isMissing }
+        for item in project.media + waiting where !sources.contains(item.path) && !isInside(item.path) { sources.append(item.path) }
         let total = sources.reduce(0) { $0 + size($1) }
         let parent = manager.fileExists(atPath: folder.path) ? folder : folder.deletingLastPathComponent()
         if let free = try? parent.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
@@ -1452,12 +1483,15 @@ enum Collector {
                 done += size(path)
             }
             var result = project
-            for i in result.media.indices {
-                if let path = copied[result.media[i].path] {
-                    result.media[i].path = path
-                    result.media[i].bookmark = try? URL(fileURLWithPath: path).bookmarkData()
-                }
+            func moved(_ item: MediaItem) -> MediaItem {
+                guard let path = copied[item.path] else { return item }
+                var item = item
+                item.path = path
+                item.bookmark = try? URL(fileURLWithPath: path).bookmarkData()
+                return item
             }
+            result.media = result.media.map(moved)
+            result.library = result.library?.map(moved)
             let file = folder.appendingPathComponent(name + ".simplecut")
             try storage.saveProject(result, to: file)
             _ = progress(1, "")
@@ -1484,23 +1518,31 @@ extension Project {
         var result = self
         result.format = neededFormat
         let start = folder.standardizedFileURL.path + "/"
-        for i in result.media.indices {
-            let path = URL(fileURLWithPath: result.media[i].path).standardizedFileURL.path
-            result.media[i].relative = path.hasPrefix(start) ? String(path.dropFirst(start.count)) : nil
+        func noted(_ item: MediaItem) -> MediaItem {
+            let path = URL(fileURLWithPath: item.path).standardizedFileURL.path
+            var item = item
+            item.relative = path.hasPrefix(start) ? String(path.dropFirst(start.count)) : nil
+            return item
         }
+        result.media = result.media.map(noted)
+        result.library = result.library?.map(noted)
         return result
     }
 
     /// The opposite, after opening: files beside the project come first, then the place they had before.
     mutating func findFiles(besides folder: URL) {
-        for i in media.indices {
-            if let relative = media[i].relative {
+        func found(_ item: MediaItem) -> MediaItem {
+            var item = item
+            if let relative = item.relative {
                 let near = folder.appendingPathComponent(relative)
-                if FileManager.default.fileExists(atPath: near.path) { media[i].path = near.path }
+                if FileManager.default.fileExists(atPath: near.path) { item.path = near.path }
             }
-            media[i].relative = nil
-            media[i].refreshLocation()
+            item.relative = nil
+            item.refreshLocation()
+            return item
         }
+        media = media.map(found)
+        library = library?.map(found)
     }
 }
 
@@ -1509,7 +1551,7 @@ extension AppModel {
         guard !project.isEmpty else { return }
         let panel = NSSavePanel()
         panel.title = "Save with All Files"
-        panel.message = "SimpleCut makes a folder with the project and a copy of every video, sound and picture it uses."
+        panel.message = "SimpleCut makes a folder with the project and a copy of every video, sound and picture in its library."
         panel.nameFieldLabel = "Folder name:"
         panel.nameFieldStringValue = projectName
         panel.prompt = "Save"
@@ -1521,7 +1563,7 @@ extension AppModel {
             return
         }
         pause()
-        let project = project, storage = storage
+        let project = wholeProject, storage = storage
         copying = CopyProgress(done: 0, name: "")
         let stopper = Stopper()
         copyStopper = stopper
@@ -3641,6 +3683,7 @@ final class FilePreview: ObservableObject {
         marks[item.path, default: Marks()].setEnd(Double(frame) / Double(fps))
         if isPlaying { move(to: endFrame) }
     }
+    func forgetMarks() { marks = [:] }
     func clearMarks() { if let item { marks[item.path] = nil } }
 }
 
@@ -4696,6 +4739,8 @@ struct Project: Codable, Equatable {
     var audio: [[Clip]] = Array(repeating: [], count: Project.audioTrackCount)
     var media: [MediaItem] = []
     var markers: [Int] = []       // frames on the timeline, in order
+    /// The files in the library, used or not. Only in saved projects: while editing, `AppModel` keeps them, so that undo leaves them alone.
+    var library: [MediaItem]?
 
     init() {}
 
@@ -4715,7 +4760,18 @@ struct Project: Codable, Equatable {
         format = Project.currentFormat      // saved in today’s format from now on
         while audio.count < Project.audioTrackCount { audio.append([]) }
         media = try c.decode([MediaItem].self, forKey: .media)
+        library = try c.decodeIfPresent([MediaItem].self, forKey: .library)
         markers = (try c.decodeIfPresent([Int].self, forKey: .markers) ?? []).filter { $0 >= 0 }.sorted()
+    }
+
+    /// Takes the library out of a project that was just opened. Projects from before 1.5 have only the files they use.
+    /// A missing file is always listed, because that is where it can be found again.
+    mutating func takeLibrary() -> [MediaItem] {
+        defer { library = nil }
+        guard let library else {
+            return media.enumerated().filter { i, item in !media[..<i].contains { $0.path == item.path } }.map(\.element)
+        }
+        return library + media.filter { item in item.isMissing && !library.contains { $0.id == item.id || $0.path == item.path } }
     }
 
     /// The oldest format that can hold this project, so that earlier versions of SimpleCut can open it whenever possible.
@@ -6641,6 +6697,15 @@ enum SelfTest {
               "The folder opens on another Mac without the originals", "\(contents)")
         _ = file
 
+        // A file that only waits in the library is copied too; one that is gone does not stand in the way.
+        var waiting = Project()
+        let spare = try write("F/rezervă.png", "six")
+        waiting.library = [MediaItem(name: "rezervă.png", path: spare.path, kind: .picture), MediaItem(name: "lost", path: "/lost.mov", kind: .video)]
+        let shelf = folder.appendingPathComponent("Raft")
+        var kept = try storage.loadProject(try Collector.collect(waiting, named: "Raft", into: shelf, storage: storage))
+        let shown = kept.takeLibrary()
+        check(shown.count == 2 && shown[0].path.hasPrefix(shelf.path) && !shown[0].isMissing && shown[1].isMissing, "Files waiting in the library are copied as well", "\(shown.map(\.path))")
+
         // Adding a file later and saving again copies only the new one.
         var more = opened
         let extra = try write("D/nou.png", "four")
@@ -6801,6 +6866,27 @@ enum SelfTest {
             check(loadFailed && saveFailed && (try? Data(contentsOf: url)) == Data(text.utf8),
                   "\(url.lastPathComponent) is refused and never overwritten")
         }
+        // A project keeps its whole library, whether the files are used or not.
+        let here = folder.appendingPathComponent("here.mov")
+        try Data([1]).write(to: here)
+        let used = MediaItem(name: "here", path: here.path, kind: .video, duration: 4, fps: 25), idle = MediaItem(name: "idle", path: here.path + "2", kind: .audio, duration: 3),
+            gone = MediaItem(name: "gone", path: "/gone.mov", kind: .video, duration: 4, fps: 25)
+        var full = Project()
+        [used, gone].forEach { full.remember($0); full.insertMain(full.newClip(for: $0), at: 0) }
+        var whole = full
+        whole.library = [used, idle]
+        let shelf = folder.appendingPathComponent("Shelf.simplecut")
+        try storage.saveProject(whole, to: shelf)
+        var opened = try storage.loadProject(shelf)
+        let taken = opened.takeLibrary()
+        check(taken.map(\.name) == ["here", "idle", "gone"] && opened.library == nil && opened == full, "A project is saved with its own library, and missing files can be found again",
+              "\(taken.map(\.name))")
+        var bare = Project()
+        bare.library = []
+        try storage.saveProject(bare, to: shelf)
+        var emptied = try storage.loadProject(shelf), older = full
+        older.remember(MediaItem(name: "again", path: here.path, kind: .video))
+        check(emptied.takeLibrary().isEmpty && older.takeLibrary().map(\.name) == ["here", "gone"], "An empty library stays empty, and older projects list each file they use once")
         var recents: [RecentProject] = []
         func recent(_ name: String, picture: Data? = nil) -> RecentProject {
             RecentProject(path: folder.appendingPathComponent(name).path, date: Date(), seconds: 90, clips: 3, picture: picture)
@@ -8121,11 +8207,11 @@ struct StartView: View {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 96, height: 96).accessibilityHidden(true)
                 Text("SimpleCut").font(.system(size: 30, weight: .bold))
                 Spacer().frame(height: 8)
-                if !model.project.isEmpty {
+                if model.hasWork {
                     button("Continue Editing", model.hasUnsavedChanges ? "\(model.projectName), with unsaved changes" : model.projectName,
                            "play.fill", main: true) { model.showsStart = false }
                 }
-                button("New Project", "Start with an empty timeline", "plus", main: model.project.isEmpty) { model.newProject() }
+                button("New Project", "Start with an empty timeline and library", "plus", main: !model.hasWork) { model.newProject() }
                 button("Open Project…", "Find a project on this Mac", "folder") { model.openProject() }
                 Spacer()
                 Toggle("Show this when SimpleCut opens", isOn: $model.startsWithStart).font(.callout).foregroundColor(.secondary)
@@ -11357,8 +11443,8 @@ cat > "$NEW/Contents/Info.plist" <<'SIMPLECUT_END'
   <key>CFBundleExecutable</key><string>SimpleCut</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.4</string>
-  <key>CFBundleVersion</key><string>21</string>
+  <key>CFBundleShortVersionString</key><string>1.5</string>
+  <key>CFBundleVersion</key><string>22</string>
   <key>CFBundleDevelopmentRegion</key><string>en-GB</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
