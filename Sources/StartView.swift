@@ -63,32 +63,42 @@ struct RecentRow: View {
 
     var body: some View {
         let missing = recent.isMissing
-        Button { model.openRecent(recent) } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    Color.black
-                    if let data = recent.picture, let image = NSImage(data: data) {
-                        Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
-                    } else { Image(systemName: "film").foregroundColor(.secondary) }
+        HStack(spacing: 4) {
+            Button { model.openRecent(recent) } label: {
+                HStack(spacing: 14) {
+                    ZStack {
+                        Color.black
+                        if let data = recent.picture, let image = NSImage(data: data) {
+                            Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+                        } else { Image(systemName: "film").foregroundColor(.secondary) }
+                    }
+                    .frame(width: 112, height: 63).clipShape(RoundedRectangle(cornerRadius: 5))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(recent.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                        Text(missing ? "File not found" : "\(length) · \(recent.clips) clip\(recent.clips == 1 ? "" : "s")")
+                            .font(.callout).foregroundColor(missing ? .red : .secondary)
+                        Text(folder).font(.caption).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer()
+                    Text(when).font(.callout).foregroundColor(.secondary)
                 }
-                .frame(width: 112, height: 63).clipShape(RoundedRectangle(cornerRadius: 5))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(recent.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                    Text(missing ? "File not found" : "\(length) · \(recent.clips) clip\(recent.clips == 1 ? "" : "s")")
-                        .font(.callout).foregroundColor(missing ? .red : .secondary)
-                    Text(folder).font(.caption).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
-                }
-                Spacer()
-                Text(when).font(.callout).foregroundColor(.secondary)
+                .opacity(missing ? 0.6 : 1).contentShape(Rectangle())
             }
-            .padding(8).opacity(missing ? 0.6 : 1)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05))).contentShape(Rectangle())
+            .buttonStyle(.plain).help(recent.path)
+            Menu { choices(missing) } label: { Image(systemName: "ellipsis.circle").font(.system(size: 16)) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 34, height: 34)
+                .help("Find, hide or delete this project").accessibilityLabel("More for \(recent.name)")
         }
-        .buttonStyle(.plain).help(recent.path)
-        .contextMenu {
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([recent.url]) }.disabled(missing)
-            Button("Remove from This List") { model.forgetRecent(recent.path) }
-        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05)))
+        .contextMenu { choices(missing) }
+    }
+
+    @ViewBuilder private func choices(_ missing: Bool) -> some View {
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([recent.url]) }.disabled(missing)
+        Button("Remove from This List") { model.forgetRecent(recent.path) }
+        Divider()
+        Button("Move to Bin…", role: .destructive) { model.binRecent(recent) }.disabled(missing)
     }
 
     private var length: String {

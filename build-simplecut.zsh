@@ -1317,6 +1317,12 @@ final class AppModel: ObservableObject {
         autosaveNow()
     }
 
+    /// Leaves an empty project, without asking, and shows the start screen.
+    func closeProject() {
+        show(Project(), url: nil, unsaved: false)
+        showsStart = true
+    }
+
     func newProject() {
         guard mayReplaceProject() else { return }
         show(Project(), url: nil, unsaved: false)
@@ -5458,6 +5464,33 @@ extension Array where Element == RecentProject {
     }
 }
 
+extension RecentProject {
+    /// The folder made by Save with All Files, if this project is in one. It holds copies of videos, so it may be large.
+    var ownFolder: URL? {
+        let folder = url.deletingLastPathComponent()
+        var isFolder: ObjCBool = false
+        guard folder.lastPathComponent.precomposedStringWithCanonicalMapping == name.precomposedStringWithCanonicalMapping,
+              FileManager.default.fileExists(atPath: folder.appendingPathComponent(Collector.filesFolder).path, isDirectory: &isFolder), isFolder.boolValue
+        else { return nil }
+        return folder
+    }
+
+    /// What is asked before the project goes to the Bin.
+    func warning(isOpen: Bool, hasChanges: Bool) -> String {
+        var text = "You can get it back from the Bin until you empty it. Your videos, music and pictures are not touched."
+        if isOpen { text += "\n\nThis project is open, so it will be closed." + (hasChanges ? " Changes you have not saved will be lost." : "") }
+        if ownFolder != nil { text += "\n\nIts folder also holds copies of the files it uses. That folder is left alone and shown in Finder, so you can decide." }
+        return text
+    }
+
+    /// Moves the project file to the Bin, and nothing else. Never deletes for good: where there is no Bin, it fails and the file stays.
+    func moveToBin() throws {
+        let kind = try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile
+        guard url.pathExtension.lowercased() == "simplecut", kind == true else { throw SimpleCutError("It is not a SimpleCut project file.") }
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    }
+}
+
 extension Storage {
     var recentsURL: URL { folder.appendingPathComponent("Recent projects.json") }
 }
@@ -5491,6 +5524,32 @@ extension AppModel {
     }
 
     func forgetRecent(_ path: String) { recents.removeAll { $0.path == path }; saveRecents() }
+
+    func isOpen(_ recent: RecentProject) -> Bool { fileURL?.standardizedFileURL.path == recent.url.standardizedFileURL.path }
+
+    /// Asks first.
+    func binRecent(_ recent: RecentProject) {
+        let alert = NSAlert()
+        alert.messageText = "Move “\(recent.name)” to the Bin?"
+        alert.informativeText = recent.warning(isOpen: isOpen(recent), hasChanges: hasUnsavedChanges)
+        alert.addButton(withTitle: "Move to Bin").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let folder = recent.ownFolder
+        if binNow(recent), let folder { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+    }
+
+    /// If anything goes wrong, the project stays where it is and in the list.
+    @discardableResult
+    func binNow(_ recent: RecentProject) -> Bool {
+        do { try recent.moveToBin() } catch {
+            errorMessage = "“\(recent.name)” was not moved to the Bin. It is still where it was.\n\(error.localizedDescription)"
+            return false
+        }
+        if isOpen(recent) { closeProject() }
+        forgetRecent(recent.path)
+        return true
+    }
 
     func clearRecents() {
         recents = []
@@ -7048,6 +7107,20 @@ enum SelfTest {
         var emptied = try storage.loadProject(shelf), older = full
         older.remember(MediaItem(name: "again", path: here.path, kind: .video))
         check(emptied.takeLibrary().isEmpty && older.takeLibrary().map(\.name) == ["here", "gone"], "An empty library stays empty, and older projects list each file they use once")
+        // What the start screen says and does before a project goes to the Bin. Nothing is put in the real Bin here.
+        let gathered = folder.appendingPathComponent("Vacanță/Vacanță.simplecut")
+        try FileManager.default.createDirectory(at: gathered.deletingLastPathComponent().appendingPathComponent("Files"), withIntermediateDirectories: true)
+        try storage.saveProject(Project(), to: gathered)
+        func entry(_ url: URL) -> RecentProject { RecentProject(path: url.path, date: Date(), seconds: 1, clips: 1) }
+        check(entry(gathered).ownFolder?.lastPathComponent.precomposedStringWithCanonicalMapping == "Vacanță" && entry(good).ownFolder == nil, "A project saved with its files knows its folder")
+        let calm = entry(good).warning(isOpen: false, hasChanges: true), open = entry(gathered).warning(isOpen: true, hasChanges: true)
+        check(!calm.contains("open") && !calm.contains("lost") && open.contains("will be lost") && open.contains("left alone") && !entry(good).warning(isOpen: true, hasChanges: false).contains("lost"),
+              "The question about the Bin fits the project")
+        var spared = 0
+        for url in [here, gathered.deletingLastPathComponent(), folder.appendingPathComponent("None.simplecut")] {
+            do { try entry(url).moveToBin() } catch { spared += 1 }
+        }
+        check(spared == 3 && FileManager.default.fileExists(atPath: here.path) && FileManager.default.fileExists(atPath: gathered.path), "Only project files can go to the Bin")
         var recents: [RecentProject] = []
         func recent(_ name: String, picture: Data? = nil) -> RecentProject {
             RecentProject(path: folder.appendingPathComponent(name).path, date: Date(), seconds: 90, clips: 3, picture: picture)
@@ -8574,32 +8647,42 @@ struct RecentRow: View {
 
     var body: some View {
         let missing = recent.isMissing
-        Button { model.openRecent(recent) } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    Color.black
-                    if let data = recent.picture, let image = NSImage(data: data) {
-                        Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
-                    } else { Image(systemName: "film").foregroundColor(.secondary) }
+        HStack(spacing: 4) {
+            Button { model.openRecent(recent) } label: {
+                HStack(spacing: 14) {
+                    ZStack {
+                        Color.black
+                        if let data = recent.picture, let image = NSImage(data: data) {
+                            Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+                        } else { Image(systemName: "film").foregroundColor(.secondary) }
+                    }
+                    .frame(width: 112, height: 63).clipShape(RoundedRectangle(cornerRadius: 5))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(recent.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                        Text(missing ? "File not found" : "\(length) · \(recent.clips) clip\(recent.clips == 1 ? "" : "s")")
+                            .font(.callout).foregroundColor(missing ? .red : .secondary)
+                        Text(folder).font(.caption).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer()
+                    Text(when).font(.callout).foregroundColor(.secondary)
                 }
-                .frame(width: 112, height: 63).clipShape(RoundedRectangle(cornerRadius: 5))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(recent.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                    Text(missing ? "File not found" : "\(length) · \(recent.clips) clip\(recent.clips == 1 ? "" : "s")")
-                        .font(.callout).foregroundColor(missing ? .red : .secondary)
-                    Text(folder).font(.caption).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
-                }
-                Spacer()
-                Text(when).font(.callout).foregroundColor(.secondary)
+                .opacity(missing ? 0.6 : 1).contentShape(Rectangle())
             }
-            .padding(8).opacity(missing ? 0.6 : 1)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05))).contentShape(Rectangle())
+            .buttonStyle(.plain).help(recent.path)
+            Menu { choices(missing) } label: { Image(systemName: "ellipsis.circle").font(.system(size: 16)) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 34, height: 34)
+                .help("Find, hide or delete this project").accessibilityLabel("More for \(recent.name)")
         }
-        .buttonStyle(.plain).help(recent.path)
-        .contextMenu {
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([recent.url]) }.disabled(missing)
-            Button("Remove from This List") { model.forgetRecent(recent.path) }
-        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05)))
+        .contextMenu { choices(missing) }
+    }
+
+    @ViewBuilder private func choices(_ missing: Bool) -> some View {
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([recent.url]) }.disabled(missing)
+        Button("Remove from This List") { model.forgetRecent(recent.path) }
+        Divider()
+        Button("Move to Bin…", role: .destructive) { model.binRecent(recent) }.disabled(missing)
     }
 
     private var length: String {
@@ -11757,8 +11840,8 @@ cat > "$NEW/Contents/Info.plist" <<'SIMPLECUT_END'
   <key>CFBundleExecutable</key><string>SimpleCut</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.6</string>
-  <key>CFBundleVersion</key><string>23</string>
+  <key>CFBundleShortVersionString</key><string>1.7</string>
+  <key>CFBundleVersion</key><string>24</string>
   <key>CFBundleDevelopmentRegion</key><string>en-GB</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>

@@ -663,6 +663,20 @@ enum SelfTest {
         var emptied = try storage.loadProject(shelf), older = full
         older.remember(MediaItem(name: "again", path: here.path, kind: .video))
         check(emptied.takeLibrary().isEmpty && older.takeLibrary().map(\.name) == ["here", "gone"], "An empty library stays empty, and older projects list each file they use once")
+        // What the start screen says and does before a project goes to the Bin. Nothing is put in the real Bin here.
+        let gathered = folder.appendingPathComponent("Vacanță/Vacanță.simplecut")
+        try FileManager.default.createDirectory(at: gathered.deletingLastPathComponent().appendingPathComponent("Files"), withIntermediateDirectories: true)
+        try storage.saveProject(Project(), to: gathered)
+        func entry(_ url: URL) -> RecentProject { RecentProject(path: url.path, date: Date(), seconds: 1, clips: 1) }
+        check(entry(gathered).ownFolder?.lastPathComponent.precomposedStringWithCanonicalMapping == "Vacanță" && entry(good).ownFolder == nil, "A project saved with its files knows its folder")
+        let calm = entry(good).warning(isOpen: false, hasChanges: true), open = entry(gathered).warning(isOpen: true, hasChanges: true)
+        check(!calm.contains("open") && !calm.contains("lost") && open.contains("will be lost") && open.contains("left alone") && !entry(good).warning(isOpen: true, hasChanges: false).contains("lost"),
+              "The question about the Bin fits the project")
+        var spared = 0
+        for url in [here, gathered.deletingLastPathComponent(), folder.appendingPathComponent("None.simplecut")] {
+            do { try entry(url).moveToBin() } catch { spared += 1 }
+        }
+        check(spared == 3 && FileManager.default.fileExists(atPath: here.path) && FileManager.default.fileExists(atPath: gathered.path), "Only project files can go to the Bin")
         var recents: [RecentProject] = []
         func recent(_ name: String, picture: Data? = nil) -> RecentProject {
             RecentProject(path: folder.appendingPathComponent(name).path, date: Date(), seconds: 90, clips: 3, picture: picture)

@@ -37,6 +37,33 @@ extension Array where Element == RecentProject {
     }
 }
 
+extension RecentProject {
+    /// The folder made by Save with All Files, if this project is in one. It holds copies of videos, so it may be large.
+    var ownFolder: URL? {
+        let folder = url.deletingLastPathComponent()
+        var isFolder: ObjCBool = false
+        guard folder.lastPathComponent.precomposedStringWithCanonicalMapping == name.precomposedStringWithCanonicalMapping,
+              FileManager.default.fileExists(atPath: folder.appendingPathComponent(Collector.filesFolder).path, isDirectory: &isFolder), isFolder.boolValue
+        else { return nil }
+        return folder
+    }
+
+    /// What is asked before the project goes to the Bin.
+    func warning(isOpen: Bool, hasChanges: Bool) -> String {
+        var text = "You can get it back from the Bin until you empty it. Your videos, music and pictures are not touched."
+        if isOpen { text += "\n\nThis project is open, so it will be closed." + (hasChanges ? " Changes you have not saved will be lost." : "") }
+        if ownFolder != nil { text += "\n\nIts folder also holds copies of the files it uses. That folder is left alone and shown in Finder, so you can decide." }
+        return text
+    }
+
+    /// Moves the project file to the Bin, and nothing else. Never deletes for good: where there is no Bin, it fails and the file stays.
+    func moveToBin() throws {
+        let kind = try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile
+        guard url.pathExtension.lowercased() == "simplecut", kind == true else { throw SimpleCutError("It is not a SimpleCut project file.") }
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    }
+}
+
 extension Storage {
     var recentsURL: URL { folder.appendingPathComponent("Recent projects.json") }
 }
@@ -70,6 +97,32 @@ extension AppModel {
     }
 
     func forgetRecent(_ path: String) { recents.removeAll { $0.path == path }; saveRecents() }
+
+    func isOpen(_ recent: RecentProject) -> Bool { fileURL?.standardizedFileURL.path == recent.url.standardizedFileURL.path }
+
+    /// Asks first.
+    func binRecent(_ recent: RecentProject) {
+        let alert = NSAlert()
+        alert.messageText = "Move “\(recent.name)” to the Bin?"
+        alert.informativeText = recent.warning(isOpen: isOpen(recent), hasChanges: hasUnsavedChanges)
+        alert.addButton(withTitle: "Move to Bin").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let folder = recent.ownFolder
+        if binNow(recent), let folder { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
+    }
+
+    /// If anything goes wrong, the project stays where it is and in the list.
+    @discardableResult
+    func binNow(_ recent: RecentProject) -> Bool {
+        do { try recent.moveToBin() } catch {
+            errorMessage = "“\(recent.name)” was not moved to the Bin. It is still where it was.\n\(error.localizedDescription)"
+            return false
+        }
+        if isOpen(recent) { closeProject() }
+        forgetRecent(recent.path)
+        return true
+    }
 
     func clearRecents() {
         recents = []

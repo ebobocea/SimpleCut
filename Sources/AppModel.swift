@@ -807,6 +807,12 @@ final class AppModel: ObservableObject {
         autosaveNow()
     }
 
+    /// Leaves an empty project, without asking, and shows the start screen.
+    func closeProject() {
+        show(Project(), url: nil, unsaved: false)
+        showsStart = true
+    }
+
     func newProject() {
         guard mayReplaceProject() else { return }
         show(Project(), url: nil, unsaved: false)
