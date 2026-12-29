@@ -62,6 +62,7 @@ The same app works on Apple silicon and Intel Macs. It doesn't need Rosetta.
 - A library for each project, with icon and list views, filters for video, audio and images, and details about every file
 - Watch a file before using it: mark its start and end with I and O, then add it with E or insert it with W
 - Moving GIFs, which become video clips when you import them
+- Copy files in Finder, or a picture from anywhere, and press ⌘V to put them on the timeline
 - Trim, cut, move and copy clips on a timeline, with undo, autosave and backups
 - Transitions: dissolves, slides, bounces, wipes, circles and zooms, plus fades
 - Titles, picture in picture and green screen

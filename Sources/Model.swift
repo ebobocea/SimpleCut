@@ -15,8 +15,11 @@ struct MediaItem: Codable, Identifiable, Equatable {
     var fps: Double = 0
     var hasAudio = false
     var relative: String?         // only in saved projects: the place of the file beside the project
+    var fromGIF: Bool?            // a video that SimpleCut made from a moving GIF
 
     var url: URL { URL(fileURLWithPath: path) }
+    /// GIFs converted by 1.6 and 1.7 can be told by their name.
+    var isMovingGIF: Bool { kind == .video && (fromGIF == true || name.lowercased().hasSuffix(".gif")) }
     var isMissing: Bool { !FileManager.default.fileExists(atPath: path) }
 
     /// If the file was moved or renamed, the bookmark usually still finds it.
@@ -232,6 +235,9 @@ struct Project: Codable, Equatable {
 
     var format = Project.currentFormat
     var fps = 25
+    /// Who chose the frame rate. Until someone has, the first real video will.
+    var rateSource = RateSource.undecided
+    enum RateSource: String, Codable { case undecided, video, hand }
     var shape = FrameShape.landscape
     var main: [Clip] = []
     var extra: [Clip] = []
@@ -261,6 +267,8 @@ struct Project: Codable, Equatable {
         while audio.count < Project.audioTrackCount { audio.append([]) }
         media = try c.decode([MediaItem].self, forKey: .media)
         library = try c.decodeIfPresent([MediaItem].self, forKey: .library)
+        // Projects from before 1.8 do not say, so whatever they have is kept.
+        rateSource = try c.decodeIfPresent(RateSource.self, forKey: .rateSource) ?? (isEmpty ? .undecided : .video)
         markers = (try c.decodeIfPresent([Int].self, forKey: .markers) ?? []).filter { $0 >= 0 }.sorted()
     }
 
@@ -603,6 +611,18 @@ struct Project: Codable, Equatable {
     }
 
     /// Changes the frame rate, keeping every clip at the same time in seconds.
+    func isRealVideo(_ clip: Clip) -> Bool { clip.kind == .video && mediaItem(clip.mediaID)?.isMovingGIF == false }
+
+    /// Lets the first real video choose the frame rate. GIFs have odd ones, so they are not asked, and a choice made by hand stays.
+    mutating func decideRate(from items: [MediaItem]) {
+        guard rateSource != .hand, isEmpty || rateSource == .undecided,
+              let rate = items.first(where: { $0.kind == .video && !$0.isMovingGIF && $0.fps > 0 })?.fps else { return }
+        // 50 and 60 fps files are edited at half rate, which old laptops play smoothly.
+        let wanted = rate > 35 ? rate / 2 : rate
+        changeFrameRate(to: Project.frameRates.min { abs(Double($0) - wanted) < abs(Double($1) - wanted) }!)
+        rateSource = .video
+    }
+
     mutating func changeFrameRate(to new: Int) {
         guard new != fps, new > 0 else { return }
         let ratio = Double(new) / Double(fps)

@@ -39,6 +39,7 @@ enum SelfTest {
                 marking()
                 try await checkDetails(folder.appendingPathComponent("details"))
                 try await checkGIFs(folder.appendingPathComponent("gifs"))
+                try await checkPasting(folder.appendingPathComponent("pasting"))
             }
             if wants("formats") { try await checkFormats(folder.appendingPathComponent("formats")) }
             let graphics = wants("graphics") ? await GraphicsCheck.runSeparately() : .failed
@@ -854,6 +855,204 @@ enum SelfTest {
             if CMSampleBufferGetNumSamples(sample) > 0 { times.append(CMSampleBufferGetPresentationTimeStamp(sample).seconds) }
         }
         return times.sorted()
+    }
+
+    /// With a model, folder and clipboard of its own, so that nothing of the user's is read or changed.
+    @MainActor
+    private static func checkPasting(_ folder: URL) async throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        var models = 0
+        func fresh() -> AppModel {
+            models += 1
+            let model = AppModel(storage: Storage(folder: folder.appendingPathComponent("Support \(models)")), clipboard: clipboard)
+            model.showsStart = false
+            return model
+        }
+        func copy(_ urls: URL...) { 
+            clipboard.clearContents()
+            clipboard.writeObjects(urls.map { url in
+                let item = NSPasteboardItem()
+                item.setString(url.absoluteString, forType: .fileURL)
+                return item
+            })
+        }
+        func copy(_ data: Data, _ type: NSPasteboard.PasteboardType) { clipboard.clearContents(); clipboard.setData(data, forType: type) }
+        func names(_ model: AppModel, _ clips: [Clip]) -> [String] { clips.map { model.project.mediaItem($0.mediaID)?.name ?? "?" } }
+
+        let picture = file("poză.png"), other = file("alta.png"), film = file("film.mov"), tone = file("ton.wav"), gif = file("pisică.gif")
+        try writePicture(picture)
+        try writePicture(other, sideways: true)
+        try writeTone(tone, seconds: 2)
+        try await Filler.writeVideo(to: film, size: CGSize(width: 320, height: 180), fps: 30, frames: 60) { _ in 90 }
+        let whole = (x: 0, y: 0, width: 160, height: 120)
+        try writeGIF(gif, 160, 120, [GIFFrame(rect: whole, delay: 50) { _, _ in 1 }, GIFFrame(rect: whole, delay: 50) { _, _ in 2 }])
+
+        var model = fresh()
+        copy(picture)
+        for turn in 1...3 {
+            model.paste()
+            await model.pasting?.value
+            check(model.project.main.count == turn && model.selected == [model.project.main.last!.id] && model.transport.playhead == model.project.total,
+                  "Paste \(turn) selects the new clip and moves the playhead to its end", "\(model.project.main.count) \(model.transport.playhead) of \(model.project.total)")
+        }
+        check(model.library.count == 1 && model.project.media.count == 1 && Set(model.project.main.map(\.id)).count == 3, "One file pasted three times: three clips, one library entry", "\(model.library.count)")
+        let second = model.project.main[1].id
+        model.edit { $0.update(second) { $0.fadeIn = 12 } }
+        check(model.project.main.filter { $0.fadeIn == 12 }.count == 1, "Each pasted clip has its own settings")
+        model.undo()
+        model.undo()
+        check(model.project.main.count == 2, "Undo removes one pasted clip at a time", "\(model.project.main.count)")
+
+        // At the nearest join, without cutting.
+        copy(other)
+        model.movePlayhead(to: model.project.main[0].length + 10)
+        model.paste()
+        await model.pasting?.value
+        check(names(model, model.project.main) == ["poză.png", "alta.png", "poză.png"] && Set(model.project.main.map(\.length)).count == 1, "A paste goes to the join nearest the playhead and cuts nothing", "\(names(model, model.project.main))")
+
+        // Pressed again and again before the first import is done; the last press is for another file.
+        model = fresh()
+        copy(film)
+        for _ in 1...4 { model.paste() }
+        copy(picture)
+        model.paste()
+        check(model.library.isEmpty && model.pastesWaiting == 5, "All five pastes are asked for before anything is imported")
+        await model.pasting?.value
+        check(names(model, model.project.main) == Array(repeating: "film.mov", count: 4) + ["poză.png"] && model.library.count == 2 && model.pastesWaiting == 0,
+              "Quick pastes give the right clips in order, with one library entry each", "\(names(model, model.project.main)) \(model.library.count)")
+        for _ in 1...5 { model.undo() }
+        check(model.project.main.isEmpty, "Each quick paste is undone on its own")
+
+        // Several files at once.
+        model = fresh()
+        copy(picture, tone, other)
+        model.paste()
+        await model.pasting?.value
+        check(names(model, model.project.main) == ["poză.png", "alta.png"] && names(model, model.project.audio[0]) == ["ton.wav"] && model.selected.count == 3, "Several files are pasted in order, sound on an audio track")
+        model.undo()
+        check(model.project.main.count == 1 && model.project.audio[0].count == 1, "Undo takes several files back one by one")
+
+        // A picture that is not a file: the same one as PNG and as TIFF is saved and imported once.
+        model = fresh()
+        let bitmap = NSBitmapImageRep(data: try Data(contentsOf: picture))!
+        copy(bitmap.representation(using: .png, properties: [:])!, .png)
+        model.paste()
+        model.paste()
+        await model.pasting?.value
+        copy(bitmap.tiffRepresentation!, .tiff)
+        model.paste()
+        await model.pasting?.value
+        let shelf = model.storage.folder.appendingPathComponent(PastedImage.folderName), saved = (try? manager.contentsOfDirectory(atPath: shelf.path)) ?? []
+        let kept = model.library.first.flatMap { NSBitmapImageRep(data: (try? Data(contentsOf: $0.url)) ?? Data()) }
+        check(model.project.main.count == 3 && model.library.count == 1 && saved.count == 1 && saved[0].hasSuffix(".png") && kept?.pixelsWide == 300 && kept?.pixelsHigh == 400,
+              "A copied picture is saved as one PNG and imported once", "\(model.project.main.count) \(model.library.count) \(saved)")
+        let green = kept?.colorAt(x: 150, y: 50)?.usingColorSpace(.sRGB)
+        check((green?.greenComponent ?? 0) > 0.7 && (green?.redComponent ?? 1) < 0.25, "The saved picture keeps its colours and is the right way up", "\(String(describing: green))")
+        copy(try Data(contentsOf: other), .png)
+        model.paste()
+        await model.pasting?.value
+        check(model.library.count == 2 && Set(model.library.map(\.path)).count == 2, "Another copied picture gets a file of its own")
+        // Finder adds a picture of the icon to a copied file.
+        let both = NSPasteboardItem()
+        both.setString(film.absoluteString, forType: .fileURL)
+        both.setData(try Data(contentsOf: other), forType: .png)
+        clipboard.clearContents()
+        clipboard.writeObjects([both])
+        if case .files(let urls)? = Clipboard.read(clipboard) { check(urls.map(\.lastPathComponent) == ["film.mov"], "A copied file comes before the picture of its icon") }
+        else { check(false, "A copied file comes before the picture of its icon") }
+
+        // Sound: at the playhead, on the first track that is free there.
+        model = fresh()
+        copy(picture)
+        model.paste()
+        await model.pasting?.value
+        copy(tone)
+        for _ in 1...2 {
+            model.movePlayhead(to: 20)
+            model.paste()
+            await model.pasting?.value
+        }
+        let audio = model.project.audio, end = audio[1].first?.end ?? 0
+        check(audio[0].map(\.start) == [20] && audio[1].map(\.start) == [20] && model.project.main.count == 1 && model.transport.playhead == end && model.library.count == 2,
+              "Sound goes at the playhead, on the first free audio track", "\(audio.map { $0.map(\.start) }) \(model.transport.playhead)")
+        model.paste()
+        await model.pasting?.value
+        check(model.project.audio[0].map(\.start) == [20, end], "The next sound follows the one before", "\(model.project.audio.map { $0.map(\.start) })")
+
+        // The newest copy wins, whichever it is.
+        model = fresh()
+        copy(picture)
+        model.paste()
+        await model.pasting?.value
+        model.copySelection()
+        copy(other)
+        model.paste()
+        await model.pasting?.value
+        check(names(model, model.project.main) == ["poză.png", "alta.png"], "A file copied after clips is pasted instead of them", "\(names(model, model.project.main))")
+        model.select([model.project.main[0].id])
+        model.copySelection()
+        model.movePlayhead(to: model.project.total)
+        model.paste()
+        await model.pasting?.value
+        check(names(model, model.project.main) == ["poză.png", "alta.png", "poză.png"], "Clips copied after a file are pasted instead of it", "\(names(model, model.project.main))")
+        clipboard.clearContents()
+        clipboard.setString("text", forType: .string)
+        check(Clipboard.read(clipboard) == nil && !Clipboard.offers(clipboard), "Copied text is not something to paste on the timeline")
+
+        // A file that cannot be read.
+        try Data("not a film".utf8).write(to: file("stricat.mov"))
+        copy(file("stricat.mov"))
+        let clips = model.project.main.count
+        model.paste()
+        await model.pasting?.value
+        check(model.errorMessage != nil && model.project.main.count == clips && model.library.count == 2, "A file that cannot be read shows an error and changes nothing", "\(model.errorMessage ?? "no error")")
+
+        // Another project is opened while the file is still being imported, and before a second paste has begun.
+        model = fresh()
+        copy(film)
+        model.paste()
+        model.paste()
+        while !model.isImporting { await Task.yield() }
+        let before = model.libraryNumber
+        model.newProject()
+        await model.pasting?.value
+        check(model.libraryNumber == before + 1 && model.project.isEmpty && model.library.isEmpty && model.pastesWaiting == 0, "A paste is dropped when another project is opened", "\(model.project.main.count) \(model.library.count)")
+
+        // The first real video decides the frame rate.
+        model = fresh()
+        copy(gif)
+        model.paste()
+        await model.pasting?.value
+        check(model.project.main.count == 1 && model.library.first?.isMovingGIF == true && model.project.fps == 25, "A moving GIF does not choose the frame rate", "\(model.project.fps)")
+        let seconds = Double(model.project.total) / Double(model.project.fps)
+        copy(film)
+        model.paste()
+        await model.pasting?.value
+        check(model.project.fps == 30 && names(model, model.project.main) == ["pisică.gif", "film.mov"] && abs(Double(model.project.main[0].length) / 30 - seconds) < 0.05,
+              "A GIF first, then a 30 fps video: the project is 30 fps", "\(model.project.fps) \(names(model, model.project.main))")
+        let films = await model.importFiles([gif, film])
+        model = fresh()
+        model.addToTimeline([films[0]])
+        model.addToTimeline([films[1]])
+        check(model.project.fps == 30, "The same when they are added from the library", "\(model.project.fps)")
+        model = fresh()
+        model.chooseFrameRate(24)
+        model.addToTimeline(films)
+        check(model.project.fps == 24, "A frame rate chosen by hand stays", "\(model.project.fps)")
+
+        // Only files in the library, nothing on the timeline.
+        model = fresh()
+        check(!model.hasWork, "An empty project has nothing to save with its files")
+        _ = await model.importFiles([picture, tone])
+        check(model.project.isEmpty && model.hasWork, "Files in the library are enough for Save with All Files")
+        let target = folder.appendingPathComponent("Doar bibliotecă")
+        var opened = try model.storage.loadProject(try Collector.collect(model.wholeProject, named: "Doar bibliotecă", into: target, storage: model.storage))
+        let shown = opened.takeLibrary()
+        check(opened.isEmpty && shown.map(\.name) == ["poză.png", "ton.wav"] && shown.allSatisfy { !$0.isMissing && $0.path.hasPrefix(target.path) }, "A library-only project is saved with all its files", "\(shown.map(\.path))")
     }
 
     private static func checkGIFs(_ folder: URL) async throws {

@@ -1257,7 +1257,12 @@ final class TimelineNSView: NSView {
         }
         menu.addItem(.separator())
         add("Copy", to: menu) { model.copySelection() }
-        if model.canPaste { add("Paste at Playhead", to: menu) { model.paste() } }
+        if model.canPaste {
+            // The same command as Edit > Paste.
+            let item = NSMenuItem(title: "Paste at Playhead", action: #selector(paste(_:)), keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
         add(several ? "Delete \(model.selected.count) Clips" : "Delete", to: menu) { model.deleteSelection() }
         return menu
     }

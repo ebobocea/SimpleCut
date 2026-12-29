@@ -223,9 +223,12 @@ extension AppModel {
             if let selection, let clip = project.clip(selection) { movePlayhead(to: clip.end) }
             return
         }
-        let playhead = transport.playhead
-        var last: UUID?, end = playhead
+        let moment = Double(transport.playhead) / Double(project.fps)
+        var last: UUID?, end = transport.playhead
         edit { project in
+            project.decideRate(from: items)
+            let playhead = Int((moment * Double(project.fps)).rounded())
+            end = playhead
             let pictures = items.filter { $0.kind != .audio }, sounds = items.filter { $0.kind == .audio }
             for item in items where project.mediaItem(item.id)?.isMissing != false { project.remember(item) }
             let clips = pictures.map { project.newClip(for: $0, marks: preview.marks[$0.path]) }
@@ -244,8 +247,7 @@ extension AppModel {
 
     /// Chosen by hand, a frame rate is kept even if the first video has another.
     func chooseFrameRate(_ rate: Int) {
-        hasChosenRate = true
-        edit { $0.changeFrameRate(to: rate) }
+        edit { $0.changeFrameRate(to: rate); $0.rateSource = .hand }
     }
 }
 

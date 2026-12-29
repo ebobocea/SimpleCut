@@ -597,7 +597,6 @@ final class AppModel: ObservableObject {
     let transport = Transport()
     let preview = FilePreview()
     var keepsPreview = false      // while a library file is added without leaving the library
-    var hasChosenRate = false     // the frame rate was picked by hand for this project
     let player = AVPlayer()
     let recorder = VoiceRecorder()
     let scrubSound = ScrubSound()
@@ -605,7 +604,20 @@ final class AppModel: ObservableObject {
     @Published var scrubsSound = UserDefaults.standard.object(forKey: "scrubsSound") as? Bool ?? true {
         didSet { UserDefaults.standard.set(scrubsSound, forKey: "scrubsSound") }
     }
-    let storage = Storage.standard
+    let storage: Storage
+    let clipboard: NSPasteboard
+
+    /// The self-test uses a model of its own, with another folder and clipboard. So does a test copy of the app, with SIMPLECUT_CLIPBOARD.
+    init(storage: Storage = .standard, clipboard: NSPasteboard = ProcessInfo.processInfo.environment["SIMPLECUT_CLIPBOARD"]
+        .map { NSPasteboard(name: NSPasteboard.Name($0)) } ?? .general) {
+        self.storage = storage
+        self.clipboard = clipboard
+    }
+
+    /// Pastes that are still importing.
+    var pasting: Task<Void, Never>?
+    var pastesWaiting = 0
+    var playheadOfLastPaste = 0
 
     private var exporter: Exporter?
     private var buildTask: Task<Void, Never>?
@@ -620,7 +632,7 @@ final class AppModel: ObservableObject {
     private var hasStartedPlaying = false
     private var savedProject: Project? = Project()     // nil when the project has never matched a file
     private var savedLibrary: [MediaItem] = []
-    private var libraryNumber = 0                      // goes up when another project brings its own library
+    private(set) var libraryNumber = 0                      // goes up when another project brings its own library
     var showStill: (CGImage?) -> Void = { _ in }
 
     var projectName: String { fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled" }
@@ -732,6 +744,8 @@ final class AppModel: ObservableObject {
     }
 
     private func replaceProject(with new: Project, delay: Double = 0) {
+        // The playhead stays at the same moment when the frame rate changes.
+        if new.fps != project.fps { transport.playhead = Int((Double(transport.playhead) * Double(new.fps) / Double(project.fps)).rounded()) }
         // Markers change nothing that is seen or heard, so they can be set while playing without a hitch.
         if new.withoutMarkers == project.withoutMarkers {
             project = new
@@ -1044,7 +1058,7 @@ final class AppModel: ObservableObject {
             // A GIF from an earlier version may be here as a still picture; importing it again brings in the moving one.
             if let known = library.first(where: { $0.path == url.path }), known.kind != .picture || AnimatedGIF.source(url) == nil { items.append(known); continue }
             do {
-                let item = try await Importer.item(for: url)
+                let item = try await Importer.item(for: url, converted: storage.folder.appendingPathComponent(AnimatedGIF.folderName))
                 guard number == libraryNumber else { return [] }      // another project was opened meanwhile
                 // The same GIF always leads to the same video.
                 if let known = library.first(where: { $0.path == item.path }) { items.append(known); continue }
@@ -1102,11 +1116,9 @@ final class AppModel: ObservableObject {
         guard !items.isEmpty else { return }
         var last: UUID?
         edit { project in
-            if project.isEmpty, !hasChosenRate, let rate = items.first(where: { $0.kind == .video && $0.fps > 0 })?.fps {
-                // 50 and 60 fps files are edited at half rate, which old laptops play smoothly.
-                let wanted = rate > 35 ? rate / 2 : rate
-                project.changeFrameRate(to: Project.frameRates.min { abs(Double($0) - wanted) < abs(Double($1) - wanted) }!)
-            }
+            let seconds = frame.map { Double($0) / Double(project.fps) }
+            project.decideRate(from: items)
+            let before = project, frame = seconds.map { Int(($0 * Double(project.fps)).rounded()) }
             var index = frame.map { project.mainIndex(near: $0) } ?? project.main.count
             var position = frame
             for item in items {
@@ -1127,6 +1139,8 @@ final class AppModel: ObservableObject {
                     index += 1
                 }
             }
+            project.tidy()
+            project.follow(from: before)
         }
         selection = last
     }
@@ -1301,7 +1315,6 @@ final class AppModel: ObservableObject {
         library = new.takeLibrary()
         libraryNumber += 1
         savedLibrary = library
-        hasChosenRate = false
         project = new
         fileURL = url
         hasUnsavedChanges = unsaved
@@ -1706,7 +1719,7 @@ extension Project {
 
 extension AppModel {
     func saveWithFiles() {
-        guard !project.isEmpty else { return }
+        guard hasWork else { return }
         let panel = NSSavePanel()
         panel.title = "Save with All Files"
         panel.message = "SimpleCut makes a folder with the project and a copy of every video, sound and picture in its library."
@@ -2845,6 +2858,7 @@ enum Importer {
             do {
                 var item = try await item(for: try await AnimatedGIF.video(for: url, moving, in: converted))
                 item.name = url.lastPathComponent        // the name people know
+                item.fromGIF = true
                 return item
             } catch { throw SimpleCutError("The moving GIF “\(url.lastPathComponent)” could not be turned into a video.\n\(error.localizedDescription)") }
         }
@@ -3886,9 +3900,12 @@ extension AppModel {
             if let selection, let clip = project.clip(selection) { movePlayhead(to: clip.end) }
             return
         }
-        let playhead = transport.playhead
-        var last: UUID?, end = playhead
+        let moment = Double(transport.playhead) / Double(project.fps)
+        var last: UUID?, end = transport.playhead
         edit { project in
+            project.decideRate(from: items)
+            let playhead = Int((moment * Double(project.fps)).rounded())
+            end = playhead
             let pictures = items.filter { $0.kind != .audio }, sounds = items.filter { $0.kind == .audio }
             for item in items where project.mediaItem(item.id)?.isMissing != false { project.remember(item) }
             let clips = pictures.map { project.newClip(for: $0, marks: preview.marks[$0.path]) }
@@ -3907,8 +3924,7 @@ extension AppModel {
 
     /// Chosen by hand, a frame rate is kept even if the first video has another.
     func chooseFrameRate(_ rate: Int) {
-        hasChosenRate = true
-        edit { $0.changeFrameRate(to: rate) }
+        edit { $0.changeFrameRate(to: rate); $0.rateSource = .hand }
     }
 }
 
@@ -4279,7 +4295,7 @@ struct SimpleCutApp: App {
             CommandGroup(replacing: .saveItem) {
                 Button("Save") { model.save() }.keyboardShortcut("s")
                 Button("Save As…") { model.saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
-                Button("Save with All Files…") { model.saveWithFiles() }.disabled(model.project.isEmpty || model.showsStart)
+                Button("Save with All Files…") { model.saveWithFiles() }.disabled(!model.hasWork || model.showsStart)
                 Divider()
                 Button("Export…") { model.showsExport = true }.keyboardShortcut("e").disabled(model.project.isEmpty || model.showsStart)
             }
@@ -4360,6 +4376,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             MainActor.assumeIsolated { Self.handle(event) ? nil : event }
         }
+    }
+
+    /// Edit > Paste ends up here when neither the timeline nor a box for typing has the keyboard, as after coming back from Finder.
+    @objc func paste(_ sender: Any?) {
+        guard let window = NSApp.keyWindow, window === NSApp.mainWindow, window.attachedSheet == nil, NSApp.modalWindow == nil else { NSSound.beep(); return }
+        AppModel.shared.paste()
     }
 
     /// While typing in a number box, undo belongs to the box. Titles are part of the project, so they use its undo.
@@ -4681,8 +4703,11 @@ struct MediaItem: Codable, Identifiable, Equatable {
     var fps: Double = 0
     var hasAudio = false
     var relative: String?         // only in saved projects: the place of the file beside the project
+    var fromGIF: Bool?            // a video that SimpleCut made from a moving GIF
 
     var url: URL { URL(fileURLWithPath: path) }
+    /// GIFs converted by 1.6 and 1.7 can be told by their name.
+    var isMovingGIF: Bool { kind == .video && (fromGIF == true || name.lowercased().hasSuffix(".gif")) }
     var isMissing: Bool { !FileManager.default.fileExists(atPath: path) }
 
     /// If the file was moved or renamed, the bookmark usually still finds it.
@@ -4898,6 +4923,9 @@ struct Project: Codable, Equatable {
 
     var format = Project.currentFormat
     var fps = 25
+    /// Who chose the frame rate. Until someone has, the first real video will.
+    var rateSource = RateSource.undecided
+    enum RateSource: String, Codable { case undecided, video, hand }
     var shape = FrameShape.landscape
     var main: [Clip] = []
     var extra: [Clip] = []
@@ -4927,6 +4955,8 @@ struct Project: Codable, Equatable {
         while audio.count < Project.audioTrackCount { audio.append([]) }
         media = try c.decode([MediaItem].self, forKey: .media)
         library = try c.decodeIfPresent([MediaItem].self, forKey: .library)
+        // Projects from before 1.8 do not say, so whatever they have is kept.
+        rateSource = try c.decodeIfPresent(RateSource.self, forKey: .rateSource) ?? (isEmpty ? .undecided : .video)
         markers = (try c.decodeIfPresent([Int].self, forKey: .markers) ?? []).filter { $0 >= 0 }.sorted()
     }
 
@@ -5269,6 +5299,18 @@ struct Project: Codable, Equatable {
     }
 
     /// Changes the frame rate, keeping every clip at the same time in seconds.
+    func isRealVideo(_ clip: Clip) -> Bool { clip.kind == .video && mediaItem(clip.mediaID)?.isMovingGIF == false }
+
+    /// Lets the first real video choose the frame rate. GIFs have odd ones, so they are not asked, and a choice made by hand stays.
+    mutating func decideRate(from items: [MediaItem]) {
+        guard rateSource != .hand, isEmpty || rateSource == .undecided,
+              let rate = items.first(where: { $0.kind == .video && !$0.isMovingGIF && $0.fps > 0 })?.fps else { return }
+        // 50 and 60 fps files are edited at half rate, which old laptops play smoothly.
+        let wanted = rate > 35 ? rate / 2 : rate
+        changeFrameRate(to: Project.frameRates.min { abs(Double($0) - wanted) < abs(Double($1) - wanted) }!)
+        rateSource = .video
+    }
+
     mutating func changeFrameRate(to new: Int) {
         guard new != fps, new > 0 else { return }
         let ratio = Double(new) / Double(fps)
@@ -5421,6 +5463,191 @@ extension Drawing {
             transform = transform.concatenating(CGAffineTransform(translationX: -box.midX, y: -box.midY))
                 .concatenating(CGAffineTransform(scaleX: scale, y: scale)).concatenating(CGAffineTransform(translationX: box.midX, y: box.midY))
         }
+    }
+}
+SIMPLECUT_END
+cat > "$WORK/src/Paste.swift" <<'SIMPLECUT_END'
+import AppKit
+import CryptoKit
+import ImageIO
+import UniformTypeIdentifiers
+
+/// What another app has put on the clipboard, if SimpleCut can use it.
+enum Clipboard {
+    case files([URL])
+    case image(Data)
+
+    private static let images: [NSPasteboard.PasteboardType] = [.png, .tiff] + [UTType.jpeg, .heic, .gif].map { NSPasteboard.PasteboardType($0.identifier) }
+
+    /// Files come first: for a copied file, Finder adds a picture of its icon as well.
+    static func read(_ clipboard: NSPasteboard) -> Clipboard? {
+        let found = clipboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        if !found.isEmpty { return .files(found.map { ($0 as NSURL).filePathURL ?? $0 }) }
+        guard let type = clipboard.availableType(from: images), let data = clipboard.data(forType: type) else { return nil }
+        return .image(data)
+    }
+
+    /// Looks only at the kinds of things there are, for menus.
+    static func offers(_ clipboard: NSPasteboard) -> Bool { clipboard.availableType(from: [.fileURL] + images) != nil }
+}
+
+/// A copied picture that is not a file is kept in SimpleCut's own folder, so that projects find it again.
+enum PastedImage {
+    static let folderName = "Pasted Images"
+
+    /// Named from its pixels, so the same picture is saved only once, whichever way it was copied.
+    static func save(_ data: Data, in folder: URL) throws -> URL {
+        guard let image = decode(data) else { throw SimpleCutError("The copied picture could not be read.") }
+        let row = image.width * 4
+        guard let canvas = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: row,
+                                     space: Renderer.space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue), let pixels = canvas.data else {
+            throw SimpleCutError("There was not enough memory for the copied picture.")
+        }
+        canvas.setBlendMode(.copy)
+        canvas.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard let plain = canvas.makeImage() else { throw SimpleCutError("The copied picture could not be read.") }
+        var hash = SHA256()
+        hash.update(data: Data("\(image.width)x\(image.height)".utf8))
+        hash.update(bufferPointer: UnsafeRawBufferPointer(start: pixels, count: row * image.height))
+        let mark = hash.finalize().prefix(5).map { String(format: "%02x", $0) }.joined()
+
+        let target = folder.appendingPathComponent("Pasted image \(mark).png"), manager = FileManager.default
+        if let kept = CGImageSourceCreateWithURL(target as CFURL, nil).flatMap({ CGImageSourceCreateImageAtIndex($0, 0, nil) }),
+           kept.width == image.width, kept.height == image.height { return target }
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let temporary = folder.appendingPathComponent(".\(UUID().uuidString).png")
+        defer { try? manager.removeItem(at: temporary) }
+        guard let file = CGImageDestinationCreateWithURL(temporary as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw SimpleCutError("The copied picture could not be saved.")
+        }
+        CGImageDestinationAddImage(file, plain, nil)
+        guard CGImageDestinationFinalize(file) else { throw SimpleCutError("The copied picture could not be saved.") }
+        try? manager.removeItem(at: target)       // damaged, or it would have been used
+        try manager.moveItem(at: temporary, to: target)
+        return target
+    }
+
+    /// The largest version, the right way up.
+    private static func decode(_ data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let images = (0..<min(CGImageSourceGetCount(source), 8)).compactMap { i in CGImageSourceCreateImageAtIndex(source, i, nil).map { (i, $0) } }
+        guard let (index, image) = images.max(by: { $0.1.width * $0.1.height < $1.1.width * $1.1.height }) else { return nil }
+        let facts = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+        guard (facts?[kCGImagePropertyOrientation] as? Int ?? 1) != 1 else { return image }
+        return CGImageSourceCreateThumbnailAtIndex(source, index, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(image.width, image.height)] as CFDictionary) ?? image
+    }
+}
+
+extension Project {
+    /// Adds a whole file at a time in seconds: pictures and videos at the nearest join of the main track, cutting nothing,
+    /// and sound on the first audio track that is free there.
+    mutating func place(_ item: MediaItem, near seconds: Double) -> UUID {
+        decideRate(from: [item])
+        let before = self, frame = Int((seconds * Double(fps)).rounded())
+        remember(item)
+        let clip = newClip(for: item)
+        if item.kind == .audio { insertFree(clip, near: frame, on: freeAudioTrack(at: frame, length: clip.length)) } else {
+            insertMain(clip, at: mainIndex(near: frame))
+            tidy()
+            follow(from: before)
+        }
+        return clip.id
+    }
+}
+
+extension AppModel {
+    /// Copied clips stay available when another project is opened.
+    private static var copied: Project?
+    /// How many copies had been made anywhere on this Mac at that moment. If there have been more since, the clips are no longer the newest.
+    private static var copiedAt = -1
+    private var hasNewestClips: Bool { AppModel.copied != nil && AppModel.copiedAt == clipboard.changeCount }
+    var canPaste: Bool { AppModel.copied != nil || Clipboard.offers(clipboard) }
+
+    func copySelection() {
+        guard !selected.isEmpty else { NSSound.beep(); return }
+        AppModel.copied = project.copy(of: Set(selected))
+        AppModel.copiedAt = clipboard.changeCount
+    }
+
+    func cutSelection() {
+        guard !isInLibrary else { NSSound.beep(); return }      // the clip meant is not the one in view
+        copySelection()
+        if !selected.isEmpty { deleteSelection() }
+    }
+
+    /// Pastes whatever was copied last: clips from a timeline, files from Finder, or a picture.
+    func paste() {
+        guard !showsStart else { NSSound.beep(); return }
+        // Read now, because something else may be copied before an earlier paste has finished.
+        let found = hasNewestClips ? nil : Clipboard.read(clipboard)
+        // Something copied since that cannot be used here, such as text, does not take the place of the clips.
+        if found == nil, let copied = AppModel.copied {
+            if pastesWaiting == 0 { pasteClips(copied) } else { queuePaste { [weak self] _ in self?.pasteClips(copied) } }
+            return
+        }
+        guard let found else { NSSound.beep(); return }
+        let folder = storage.folder.appendingPathComponent(PastedImage.folderName)
+        queuePaste { [weak self] seconds in
+            var urls: [URL] = []
+            switch found {
+            case .files(let files): urls = files
+            case .image(let data):
+                do { urls = [try await Task.detached(priority: .userInitiated) { try PastedImage.save(data, in: folder) }.value] } catch {
+                    self?.errorMessage = error.localizedDescription
+                    return
+                }
+            }
+            guard let self else { return }
+            let number = self.libraryNumber
+            let items = await self.importFiles(urls)
+            guard number == self.libraryNumber else { return }
+            self.place(items, at: seconds ?? self.playheadSeconds)
+        }
+    }
+
+    private var playheadSeconds: Double { Double(transport.playhead) / Double(project.fps) }
+
+    /// Pastes happen one after another, in the order they were asked for. Each is told where to go,
+    /// or nothing if it should simply follow the one before it.
+    private func queuePaste(_ work: @escaping @MainActor (Double?) async -> Void) {
+        pause()
+        let follows = pastesWaiting > 0 && transport.playhead == playheadOfLastPaste
+        let place = follows ? nil : playheadSeconds, number = libraryNumber, earlier = pasting
+        pastesWaiting += 1
+        playheadOfLastPaste = transport.playhead
+        pasting = Task {
+            await earlier?.value
+            // If another project was opened meanwhile, the paste is forgotten.
+            if number == libraryNumber { await work(place) }
+            pastesWaiting -= 1
+            playheadOfLastPaste = transport.playhead
+        }
+    }
+
+    private func pasteClips(_ copied: Project) {
+        let playhead = transport.playhead
+        var added: [UUID] = []
+        edit { added = $0.paste(copied, at: playhead) }
+        select(added)
+    }
+
+    /// Every clip is a step of its own for undo. Pictures follow each other, and so do sounds.
+    private func place(_ items: [MediaItem], at seconds: Double) {
+        guard !items.isEmpty else { return }
+        var added: [UUID] = [], next = (picture: seconds, sound: seconds), end = 0
+        for item in items {
+            var id: UUID?
+            edit { id = $0.place(item, near: item.kind == .audio ? next.sound : next.picture) }
+            guard let id, let clip = project.clip(id) else { continue }
+            added.append(id)
+            let finish = Double(clip.end) / Double(project.fps)
+            if item.kind == .audio { next.sound = finish } else { next.picture = finish }
+        }
+        end = Int(((items.contains { $0.kind != .audio } ? next.picture : next.sound) * Double(project.fps)).rounded())
+        select(added)
+        movePlayhead(to: end)
     }
 }
 SIMPLECUT_END
@@ -6483,6 +6710,7 @@ enum SelfTest {
                 marking()
                 try await checkDetails(folder.appendingPathComponent("details"))
                 try await checkGIFs(folder.appendingPathComponent("gifs"))
+                try await checkPasting(folder.appendingPathComponent("pasting"))
             }
             if wants("formats") { try await checkFormats(folder.appendingPathComponent("formats")) }
             let graphics = wants("graphics") ? await GraphicsCheck.runSeparately() : .failed
@@ -7298,6 +7526,204 @@ enum SelfTest {
             if CMSampleBufferGetNumSamples(sample) > 0 { times.append(CMSampleBufferGetPresentationTimeStamp(sample).seconds) }
         }
         return times.sorted()
+    }
+
+    /// With a model, folder and clipboard of its own, so that nothing of the user's is read or changed.
+    @MainActor
+    private static func checkPasting(_ folder: URL) async throws {
+        let manager = FileManager.default
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        var models = 0
+        func fresh() -> AppModel {
+            models += 1
+            let model = AppModel(storage: Storage(folder: folder.appendingPathComponent("Support \(models)")), clipboard: clipboard)
+            model.showsStart = false
+            return model
+        }
+        func copy(_ urls: URL...) { 
+            clipboard.clearContents()
+            clipboard.writeObjects(urls.map { url in
+                let item = NSPasteboardItem()
+                item.setString(url.absoluteString, forType: .fileURL)
+                return item
+            })
+        }
+        func copy(_ data: Data, _ type: NSPasteboard.PasteboardType) { clipboard.clearContents(); clipboard.setData(data, forType: type) }
+        func names(_ model: AppModel, _ clips: [Clip]) -> [String] { clips.map { model.project.mediaItem($0.mediaID)?.name ?? "?" } }
+
+        let picture = file("poză.png"), other = file("alta.png"), film = file("film.mov"), tone = file("ton.wav"), gif = file("pisică.gif")
+        try writePicture(picture)
+        try writePicture(other, sideways: true)
+        try writeTone(tone, seconds: 2)
+        try await Filler.writeVideo(to: film, size: CGSize(width: 320, height: 180), fps: 30, frames: 60) { _ in 90 }
+        let whole = (x: 0, y: 0, width: 160, height: 120)
+        try writeGIF(gif, 160, 120, [GIFFrame(rect: whole, delay: 50) { _, _ in 1 }, GIFFrame(rect: whole, delay: 50) { _, _ in 2 }])
+
+        var model = fresh()
+        copy(picture)
+        for turn in 1...3 {
+            model.paste()
+            await model.pasting?.value
+            check(model.project.main.count == turn && model.selected == [model.project.main.last!.id] && model.transport.playhead == model.project.total,
+                  "Paste \(turn) selects the new clip and moves the playhead to its end", "\(model.project.main.count) \(model.transport.playhead) of \(model.project.total)")
+        }
+        check(model.library.count == 1 && model.project.media.count == 1 && Set(model.project.main.map(\.id)).count == 3, "One file pasted three times: three clips, one library entry", "\(model.library.count)")
+        let second = model.project.main[1].id
+        model.edit { $0.update(second) { $0.fadeIn = 12 } }
+        check(model.project.main.filter { $0.fadeIn == 12 }.count == 1, "Each pasted clip has its own settings")
+        model.undo()
+        model.undo()
+        check(model.project.main.count == 2, "Undo removes one pasted clip at a time", "\(model.project.main.count)")
+
+        // At the nearest join, without cutting.
+        copy(other)
+        model.movePlayhead(to: model.project.main[0].length + 10)
+        model.paste()
+        await model.pasting?.value
+        check(names(model, model.project.main) == ["poză.png", "alta.png", "poză.png"] && Set(model.project.main.map(\.length)).count == 1, "A paste goes to the join nearest the playhead and cuts nothing", "\(names(model, model.project.main))")
+
+        // Pressed again and again before the first import is done; the last press is for another file.
+        model = fresh()
+        copy(film)
+        for _ in 1...4 { model.paste() }
+        copy(picture)
+        model.paste()
+        check(model.library.isEmpty && model.pastesWaiting == 5, "All five pastes are asked for before anything is imported")
+        await model.pasting?.value
+        check(names(model, model.project.main) == Array(repeating: "film.mov", count: 4) + ["poză.png"] && model.library.count == 2 && model.pastesWaiting == 0,
+              "Quick pastes give the right clips in order, with one library entry each", "\(names(model, model.project.main)) \(model.library.count)")
+        for _ in 1...5 { model.undo() }
+        check(model.project.main.isEmpty, "Each quick paste is undone on its own")
+
+        // Several files at once.
+        model = fresh()
+        copy(picture, tone, other)
+        model.paste()
+        await model.pasting?.value
+        check(names(model, model.project.main) == ["poză.png", "alta.png"] && names(model, model.project.audio[0]) == ["ton.wav"] && model.selected.count == 3, "Several files are pasted in order, sound on an audio track")
+        model.undo()
+        check(model.project.main.count == 1 && model.project.audio[0].count == 1, "Undo takes several files back one by one")
+
+        // A picture that is not a file: the same one as PNG and as TIFF is saved and imported once.
+        model = fresh()
+        let bitmap = NSBitmapImageRep(data: try Data(contentsOf: picture))!
+        copy(bitmap.representation(using: .png, properties: [:])!, .png)
+        model.paste()
+        model.paste()
+        await model.pasting?.value
+        copy(bitmap.tiffRepresentation!, .tiff)
+        model.paste()
+        await model.pasting?.value
+        let shelf = model.storage.folder.appendingPathComponent(PastedImage.folderName), saved = (try? manager.contentsOfDirectory(atPath: shelf.path)) ?? []
+        let kept = model.library.first.flatMap { NSBitmapImageRep(data: (try? Data(contentsOf: $0.url)) ?? Data()) }
+        check(model.project.main.count == 3 && model.library.count == 1 && saved.count == 1 && saved[0].hasSuffix(".png") && kept?.pixelsWide == 300 && kept?.pixelsHigh == 400,
+              "A copied picture is saved as one PNG and imported once", "\(model.project.main.count) \(model.library.count) \(saved)")
+        let green = kept?.colorAt(x: 150, y: 50)?.usingColorSpace(.sRGB)
+        check((green?.greenComponent ?? 0) > 0.7 && (green?.redComponent ?? 1) < 0.25, "The saved picture keeps its colours and is the right way up", "\(String(describing: green))")
+        copy(try Data(contentsOf: other), .png)
+        model.paste()
+        await model.pasting?.value
+        check(model.library.count == 2 && Set(model.library.map(\.path)).count == 2, "Another copied picture gets a file of its own")
+        // Finder adds a picture of the icon to a copied file.
+        let both = NSPasteboardItem()
+        both.setString(film.absoluteString, forType: .fileURL)
+        both.setData(try Data(contentsOf: other), forType: .png)
+        clipboard.clearContents()
+        clipboard.writeObjects([both])
+        if case .files(let urls)? = Clipboard.read(clipboard) { check(urls.map(\.lastPathComponent) == ["film.mov"], "A copied file comes before the picture of its icon") }
+        else { check(false, "A copied file comes before the picture of its icon") }
+
+        // Sound: at the playhead, on the first track that is free there.
+        model = fresh()
+        copy(picture)
+        model.paste()
+        await model.pasting?.value
+        copy(tone)
+        for _ in 1...2 {
+            model.movePlayhead(to: 20)
+            model.paste()
+            await model.pasting?.value
+        }
+        let audio = model.project.audio, end = audio[1].first?.end ?? 0
+        check(audio[0].map(\.start) == [20] && audio[1].map(\.start) == [20] && model.project.main.count == 1 && model.transport.playhead == end && model.library.count == 2,
+              "Sound goes at the playhead, on the first free audio track", "\(audio.map { $0.map(\.start) }) \(model.transport.playhead)")
+        model.paste()
+        await model.pasting?.value
+        check(model.project.audio[0].map(\.start) == [20, end], "The next sound follows the one before", "\(model.project.audio.map { $0.map(\.start) })")
+
+        // The newest copy wins, whichever it is.
+        model = fresh()
+        copy(picture)
+        model.paste()
+        await model.pasting?.value
+        model.copySelection()
+        copy(other)
+        model.paste()
+        await model.pasting?.value
+        check(names(model, model.project.main) == ["poză.png", "alta.png"], "A file copied after clips is pasted instead of them", "\(names(model, model.project.main))")
+        model.select([model.project.main[0].id])
+        model.copySelection()
+        model.movePlayhead(to: model.project.total)
+        model.paste()
+        await model.pasting?.value
+        check(names(model, model.project.main) == ["poză.png", "alta.png", "poză.png"], "Clips copied after a file are pasted instead of it", "\(names(model, model.project.main))")
+        clipboard.clearContents()
+        clipboard.setString("text", forType: .string)
+        check(Clipboard.read(clipboard) == nil && !Clipboard.offers(clipboard), "Copied text is not something to paste on the timeline")
+
+        // A file that cannot be read.
+        try Data("not a film".utf8).write(to: file("stricat.mov"))
+        copy(file("stricat.mov"))
+        let clips = model.project.main.count
+        model.paste()
+        await model.pasting?.value
+        check(model.errorMessage != nil && model.project.main.count == clips && model.library.count == 2, "A file that cannot be read shows an error and changes nothing", "\(model.errorMessage ?? "no error")")
+
+        // Another project is opened while the file is still being imported, and before a second paste has begun.
+        model = fresh()
+        copy(film)
+        model.paste()
+        model.paste()
+        while !model.isImporting { await Task.yield() }
+        let before = model.libraryNumber
+        model.newProject()
+        await model.pasting?.value
+        check(model.libraryNumber == before + 1 && model.project.isEmpty && model.library.isEmpty && model.pastesWaiting == 0, "A paste is dropped when another project is opened", "\(model.project.main.count) \(model.library.count)")
+
+        // The first real video decides the frame rate.
+        model = fresh()
+        copy(gif)
+        model.paste()
+        await model.pasting?.value
+        check(model.project.main.count == 1 && model.library.first?.isMovingGIF == true && model.project.fps == 25, "A moving GIF does not choose the frame rate", "\(model.project.fps)")
+        let seconds = Double(model.project.total) / Double(model.project.fps)
+        copy(film)
+        model.paste()
+        await model.pasting?.value
+        check(model.project.fps == 30 && names(model, model.project.main) == ["pisică.gif", "film.mov"] && abs(Double(model.project.main[0].length) / 30 - seconds) < 0.05,
+              "A GIF first, then a 30 fps video: the project is 30 fps", "\(model.project.fps) \(names(model, model.project.main))")
+        let films = await model.importFiles([gif, film])
+        model = fresh()
+        model.addToTimeline([films[0]])
+        model.addToTimeline([films[1]])
+        check(model.project.fps == 30, "The same when they are added from the library", "\(model.project.fps)")
+        model = fresh()
+        model.chooseFrameRate(24)
+        model.addToTimeline(films)
+        check(model.project.fps == 24, "A frame rate chosen by hand stays", "\(model.project.fps)")
+
+        // Only files in the library, nothing on the timeline.
+        model = fresh()
+        check(!model.hasWork, "An empty project has nothing to save with its files")
+        _ = await model.importFiles([picture, tone])
+        check(model.project.isEmpty && model.hasWork, "Files in the library are enough for Save with All Files")
+        let target = folder.appendingPathComponent("Doar bibliotecă")
+        var opened = try model.storage.loadProject(try Collector.collect(model.wholeProject, named: "Doar bibliotecă", into: target, storage: model.storage))
+        let shown = opened.takeLibrary()
+        check(opened.isEmpty && shown.map(\.name) == ["poză.png", "ton.wav"] && shown.allSatisfy { !$0.isMissing && $0.path.hasPrefix(target.path) }, "A library-only project is saved with all its files", "\(shown.map(\.path))")
     }
 
     private static func checkGIFs(_ folder: URL) async throws {
@@ -8376,7 +8802,7 @@ struct ShortcutsMenu: Commands {
                 Entry("Delete selected clips", "⌫") { model.deleteSelection() },
                 Entry("Copy clips", "⌘C") { model.copySelection() },
                 Entry("Remove clips to paste elsewhere", "⌘X") { model.cutSelection() },
-                Entry("Paste at playhead", "⌘V") { model.paste() },
+                Entry("Paste clips, files or a picture", "⌘V") { NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil) },
                 Entry("Undo", "⌘Z") { model.undo() },
                 Entry("Redo", "⇧⌘Z") { model.redo() },
                 Entry("Select all clips", "⌘A") { model.selectAll() },
@@ -10231,7 +10657,12 @@ final class TimelineNSView: NSView {
         }
         menu.addItem(.separator())
         add("Copy", to: menu) { model.copySelection() }
-        if model.canPaste { add("Paste at Playhead", to: menu) { model.paste() } }
+        if model.canPaste {
+            // The same command as Edit > Paste.
+            let item = NSMenuItem(title: "Paste at Playhead", action: #selector(paste(_:)), keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
         add(several ? "Delete \(model.selected.count) Clips" : "Delete", to: menu) { model.deleteSelection() }
         return menu
     }
@@ -10470,6 +10901,8 @@ extension Project {
         var piece = copied
         piece.changeFrameRate(to: fps)
         piece.media.forEach { remember($0) }
+        // The clips were fitted to this frame rate, so a later video must not change it.
+        if rateSource == .undecided, piece.main.contains(where: { piece.isRealVideo($0) }) { rateSource = .video }
         var names: [UUID: UUID] = [:]
         for clip in piece.trackIDs.flatMap({ piece.clips(on: $0) }) { names[clip.id] = UUID() }
         func renamed(_ clip: Clip) -> Clip {
@@ -10494,29 +10927,6 @@ extension Project {
 }
 
 extension AppModel {
-    /// Copied clips stay available when another project is opened.
-    private static var copied: Project?
-    var canPaste: Bool { AppModel.copied != nil }
-
-    func copySelection() {
-        guard !selected.isEmpty else { NSSound.beep(); return }
-        AppModel.copied = project.copy(of: Set(selected))
-    }
-
-    func cutSelection() {
-        guard !isInLibrary else { NSSound.beep(); return }      // the clip meant is not the one in view
-        copySelection()
-        if !selected.isEmpty { deleteSelection() }
-    }
-
-    func paste() {
-        guard let copied = AppModel.copied else { NSSound.beep(); return }
-        let playhead = transport.playhead
-        var added: [UUID] = []
-        edit { added = $0.paste(copied, at: playhead) }
-        select(added)
-    }
-
     // MARK: Following the video
 
     var followable: [Clip] { selected.filter { project.track(of: $0) != .main }.compactMap { project.clip($0) } }
@@ -11840,8 +12250,8 @@ cat > "$NEW/Contents/Info.plist" <<'SIMPLECUT_END'
   <key>CFBundleExecutable</key><string>SimpleCut</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.7</string>
-  <key>CFBundleVersion</key><string>24</string>
+  <key>CFBundleShortVersionString</key><string>1.8</string>
+  <key>CFBundleVersion</key><string>25</string>
   <key>CFBundleDevelopmentRegion</key><string>en-GB</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>

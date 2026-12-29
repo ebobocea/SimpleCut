@@ -133,6 +133,8 @@ extension Project {
         var piece = copied
         piece.changeFrameRate(to: fps)
         piece.media.forEach { remember($0) }
+        // The clips were fitted to this frame rate, so a later video must not change it.
+        if rateSource == .undecided, piece.main.contains(where: { piece.isRealVideo($0) }) { rateSource = .video }
         var names: [UUID: UUID] = [:]
         for clip in piece.trackIDs.flatMap({ piece.clips(on: $0) }) { names[clip.id] = UUID() }
         func renamed(_ clip: Clip) -> Clip {
@@ -157,29 +159,6 @@ extension Project {
 }
 
 extension AppModel {
-    /// Copied clips stay available when another project is opened.
-    private static var copied: Project?
-    var canPaste: Bool { AppModel.copied != nil }
-
-    func copySelection() {
-        guard !selected.isEmpty else { NSSound.beep(); return }
-        AppModel.copied = project.copy(of: Set(selected))
-    }
-
-    func cutSelection() {
-        guard !isInLibrary else { NSSound.beep(); return }      // the clip meant is not the one in view
-        copySelection()
-        if !selected.isEmpty { deleteSelection() }
-    }
-
-    func paste() {
-        guard let copied = AppModel.copied else { NSSound.beep(); return }
-        let playhead = transport.playhead
-        var added: [UUID] = []
-        edit { added = $0.paste(copied, at: playhead) }
-        select(added)
-    }
-
     // MARK: Following the video
 
     var followable: [Clip] { selected.filter { project.track(of: $0) != .main }.compactMap { project.clip($0) } }

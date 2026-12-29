@@ -38,7 +38,7 @@ struct ShortcutsMenu: Commands {
                 Entry("Delete selected clips", "⌫") { model.deleteSelection() },
                 Entry("Copy clips", "⌘C") { model.copySelection() },
                 Entry("Remove clips to paste elsewhere", "⌘X") { model.cutSelection() },
-                Entry("Paste at playhead", "⌘V") { model.paste() },
+                Entry("Paste clips, files or a picture", "⌘V") { NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil) },
                 Entry("Undo", "⌘Z") { model.undo() },
                 Entry("Redo", "⇧⌘Z") { model.redo() },
                 Entry("Select all clips", "⌘A") { model.selectAll() },

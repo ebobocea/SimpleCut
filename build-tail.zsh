@@ -8,8 +8,8 @@ cat > "$NEW/Contents/Info.plist" <<'SIMPLECUT_END'
   <key>CFBundleExecutable</key><string>SimpleCut</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.7</string>
-  <key>CFBundleVersion</key><string>24</string>
+  <key>CFBundleShortVersionString</key><string>1.8</string>
+  <key>CFBundleVersion</key><string>25</string>
   <key>CFBundleDevelopmentRegion</key><string>en-GB</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>

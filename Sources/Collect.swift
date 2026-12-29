@@ -114,7 +114,7 @@ extension Project {
 
 extension AppModel {
     func saveWithFiles() {
-        guard !project.isEmpty else { return }
+        guard hasWork else { return }
         let panel = NSSavePanel()
         panel.title = "Save with All Files"
         panel.message = "SimpleCut makes a folder with the project and a copy of every video, sound and picture in its library."

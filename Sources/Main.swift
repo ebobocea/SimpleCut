@@ -59,7 +59,7 @@ struct SimpleCutApp: App {
             CommandGroup(replacing: .saveItem) {
                 Button("Save") { model.save() }.keyboardShortcut("s")
                 Button("Save As…") { model.saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
-                Button("Save with All Files…") { model.saveWithFiles() }.disabled(model.project.isEmpty || model.showsStart)
+                Button("Save with All Files…") { model.saveWithFiles() }.disabled(!model.hasWork || model.showsStart)
                 Divider()
                 Button("Export…") { model.showsExport = true }.keyboardShortcut("e").disabled(model.project.isEmpty || model.showsStart)
             }
@@ -140,6 +140,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             MainActor.assumeIsolated { Self.handle(event) ? nil : event }
         }
+    }
+
+    /// Edit > Paste ends up here when neither the timeline nor a box for typing has the keyboard, as after coming back from Finder.
+    @objc func paste(_ sender: Any?) {
+        guard let window = NSApp.keyWindow, window === NSApp.mainWindow, window.attachedSheet == nil, NSApp.modalWindow == nil else { NSSound.beep(); return }
+        AppModel.shared.paste()
     }
 
     /// While typing in a number box, undo belongs to the box. Titles are part of the project, so they use its undo.

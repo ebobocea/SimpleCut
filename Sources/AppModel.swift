@@ -87,7 +87,6 @@ final class AppModel: ObservableObject {
     let transport = Transport()
     let preview = FilePreview()
     var keepsPreview = false      // while a library file is added without leaving the library
-    var hasChosenRate = false     // the frame rate was picked by hand for this project
     let player = AVPlayer()
     let recorder = VoiceRecorder()
     let scrubSound = ScrubSound()
@@ -95,7 +94,20 @@ final class AppModel: ObservableObject {
     @Published var scrubsSound = UserDefaults.standard.object(forKey: "scrubsSound") as? Bool ?? true {
         didSet { UserDefaults.standard.set(scrubsSound, forKey: "scrubsSound") }
     }
-    let storage = Storage.standard
+    let storage: Storage
+    let clipboard: NSPasteboard
+
+    /// The self-test uses a model of its own, with another folder and clipboard. So does a test copy of the app, with SIMPLECUT_CLIPBOARD.
+    init(storage: Storage = .standard, clipboard: NSPasteboard = ProcessInfo.processInfo.environment["SIMPLECUT_CLIPBOARD"]
+        .map { NSPasteboard(name: NSPasteboard.Name($0)) } ?? .general) {
+        self.storage = storage
+        self.clipboard = clipboard
+    }
+
+    /// Pastes that are still importing.
+    var pasting: Task<Void, Never>?
+    var pastesWaiting = 0
+    var playheadOfLastPaste = 0
 
     private var exporter: Exporter?
     private var buildTask: Task<Void, Never>?
@@ -110,7 +122,7 @@ final class AppModel: ObservableObject {
     private var hasStartedPlaying = false
     private var savedProject: Project? = Project()     // nil when the project has never matched a file
     private var savedLibrary: [MediaItem] = []
-    private var libraryNumber = 0                      // goes up when another project brings its own library
+    private(set) var libraryNumber = 0                      // goes up when another project brings its own library
     var showStill: (CGImage?) -> Void = { _ in }
 
     var projectName: String { fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled" }
@@ -222,6 +234,8 @@ final class AppModel: ObservableObject {
     }
 
     private func replaceProject(with new: Project, delay: Double = 0) {
+        // The playhead stays at the same moment when the frame rate changes.
+        if new.fps != project.fps { transport.playhead = Int((Double(transport.playhead) * Double(new.fps) / Double(project.fps)).rounded()) }
         // Markers change nothing that is seen or heard, so they can be set while playing without a hitch.
         if new.withoutMarkers == project.withoutMarkers {
             project = new
@@ -534,7 +548,7 @@ final class AppModel: ObservableObject {
             // A GIF from an earlier version may be here as a still picture; importing it again brings in the moving one.
             if let known = library.first(where: { $0.path == url.path }), known.kind != .picture || AnimatedGIF.source(url) == nil { items.append(known); continue }
             do {
-                let item = try await Importer.item(for: url)
+                let item = try await Importer.item(for: url, converted: storage.folder.appendingPathComponent(AnimatedGIF.folderName))
                 guard number == libraryNumber else { return [] }      // another project was opened meanwhile
                 // The same GIF always leads to the same video.
                 if let known = library.first(where: { $0.path == item.path }) { items.append(known); continue }
@@ -592,11 +606,9 @@ final class AppModel: ObservableObject {
         guard !items.isEmpty else { return }
         var last: UUID?
         edit { project in
-            if project.isEmpty, !hasChosenRate, let rate = items.first(where: { $0.kind == .video && $0.fps > 0 })?.fps {
-                // 50 and 60 fps files are edited at half rate, which old laptops play smoothly.
-                let wanted = rate > 35 ? rate / 2 : rate
-                project.changeFrameRate(to: Project.frameRates.min { abs(Double($0) - wanted) < abs(Double($1) - wanted) }!)
-            }
+            let seconds = frame.map { Double($0) / Double(project.fps) }
+            project.decideRate(from: items)
+            let before = project, frame = seconds.map { Int(($0 * Double(project.fps)).rounded()) }
             var index = frame.map { project.mainIndex(near: $0) } ?? project.main.count
             var position = frame
             for item in items {
@@ -617,6 +629,8 @@ final class AppModel: ObservableObject {
                     index += 1
                 }
             }
+            project.tidy()
+            project.follow(from: before)
         }
         selection = last
     }
@@ -791,7 +805,6 @@ final class AppModel: ObservableObject {
         library = new.takeLibrary()
         libraryNumber += 1
         savedLibrary = library
-        hasChosenRate = false
         project = new
         fileURL = url
         hasUnsavedChanges = unsaved

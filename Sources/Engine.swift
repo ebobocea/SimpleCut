@@ -58,6 +58,7 @@ enum Importer {
             do {
                 var item = try await item(for: try await AnimatedGIF.video(for: url, moving, in: converted))
                 item.name = url.lastPathComponent        // the name people know
+                item.fromGIF = true
                 return item
             } catch { throw SimpleCutError("The moving GIF “\(url.lastPathComponent)” could not be turned into a video.\n\(error.localizedDescription)") }
         }
