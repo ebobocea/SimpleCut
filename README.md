@@ -74,11 +74,11 @@ HEVC is offered only if a short trial export works on your Mac. Without HEVC har
 
 ## Learn it
 
-The [Tutorial](Tutorial) folder has everything for a 45-minute lesson:
+The [Tutorial](Tutorial) folder has everything for a 50-minute lesson. The last task needs SimpleCut 1.4 or later:
 
 - **Showcase film.mp4**: a one-minute film that shows the main features
 - **1 Showcase.simplecut**: the project behind that film
-- **2 Practice.simplecut**: an unfinished film with ten tasks written on the picture
+- **2 Practice.simplecut**: an unfinished film with eleven tasks written on the picture
 - **Lesson guide.html**: a plan for the teacher, with the answers
 
 The easiest way to get it is **SimpleCut-Tutorial.zip** from the [latest release](../../releases/latest). Keep the whole folder together, because the projects need the Files folder beside them.
