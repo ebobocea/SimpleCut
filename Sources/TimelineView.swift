@@ -920,6 +920,7 @@ final class TimelineNSView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        model.backToTimeline()
         let point = convert(event.locationInWindow, from: nil)
         guard point.x >= labelWidth else {
             if let track = rowEdge(point), let row = rows.first(where: { $0.id == track }) {
@@ -1117,6 +1118,7 @@ final class TimelineNSView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        model.backToTimeline()
         let point = convert(event.locationInWindow, from: nil)
         if point.y <= rulerHeight, point.x >= labelWidth { return rulerMenu(point) }
         guard let found = hit(point) else { return nil }

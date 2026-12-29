@@ -145,6 +145,7 @@ extension AppModel {
         librarySelection = [item.id]
         libraryAnchor = item.id
         infoItem = item
+        watch(item)
         panelTab = .info
         showsEffects = true
     }

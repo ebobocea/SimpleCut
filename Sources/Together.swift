@@ -167,6 +167,7 @@ extension AppModel {
     }
 
     func cutSelection() {
+        guard !isInLibrary else { NSSound.beep(); return }      // the clip meant is not the one in view
         copySelection()
         if !selected.isEmpty { deleteSelection() }
     }

@@ -38,12 +38,15 @@ extension AppModel {
                                                   command: keys.contains(.command), shift: keys.contains(.shift))
         if !keys.contains(.shift) || libraryAnchor == nil { libraryAnchor = item.id }
         infoItem = librarySelection.contains(item.id) ? item : library.last { librarySelection.contains($0.id) }
+        NSApp.keyWindow?.makeFirstResponder(nil)      // or the keys would go to a box that was being typed in
+        watch(infoItem)
     }
 
     /// Files out of sight are not left selected, or Add to Timeline would add them by surprise.
     func filterLibrary(_ filter: LibraryFilter) {
         libraryFilter = filter
         librarySelection.formIntersection(shownLibrary.map(\.id))
+        if let shown = preview.item, !filter.shows(shown) { backToTimeline() }
     }
 
     /// The file behind the clip selected on the timeline.
@@ -60,6 +63,7 @@ extension Project {
 
 struct LibraryView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var preview: FilePreview
 
     var body: some View {
         let shown = model.shownLibrary
@@ -93,7 +97,7 @@ struct LibraryView: View {
                     }
                     .padding(6)
                 }
-                .background(Color.black.opacity(0.001).onTapGesture { model.librarySelection = [] })
+                .background(Color.black.opacity(0.001).onTapGesture { model.librarySelection = []; model.backToTimeline() })
                 if shown.isEmpty {
                     Text(model.library.isEmpty ? "Drag video, music and pictures here,\nor click Import." : "No \(model.libraryFilter.label.lowercased()) in the library.")
                         .multilineTextAlignment(.center).foregroundColor(.secondary).allowsHitTesting(false)
@@ -102,8 +106,9 @@ struct LibraryView: View {
             .frame(maxHeight: .infinity)
             .onDrop(of: [.fileURL], isTargeted: nil, perform: dropped)
             Button(model.librarySelection.count > 1 ? "Add \(model.librarySelection.count) to Timeline" : "Add to Timeline") {
-                model.addToTimeline(model.library.filter { model.librarySelection.contains($0.id) })
+                model.addPicked(atPlayhead: false)
             }
+            .help("Adds the selected files, or the parts you marked, to the end of the timeline (E)")
             .disabled(model.librarySelection.isEmpty)
             .padding(8)
         }
@@ -112,7 +117,7 @@ struct LibraryView: View {
     // A List would not do: on macOS its rows cannot be both clicked and dragged.
     private func cell(_ item: MediaItem) -> some View {
         let used = model.usedItem
-        return LibraryCell(item: item, layout: model.libraryLayout, isMissing: item.isMissing, isSelected: model.librarySelection.contains(item.id),
+        return LibraryCell(item: item, layout: model.libraryLayout, isMissing: item.isMissing, isSelected: model.librarySelection.contains(item.id), isActive: preview.item != nil,
                            isUsed: used.map { $0.id == item.id || $0.path == item.path } ?? false)
             .contentShape(Rectangle())
             .onTapGesture { model.clickLibrary(item) }
@@ -160,6 +165,7 @@ struct LibraryCell: View {
     let layout: LibraryLayout
     let isMissing: Bool
     let isSelected: Bool
+    let isActive: Bool            // the keys belong to the library now
     let isUsed: Bool              // by the clip selected on the timeline
     @ObservedObject private var facts = MediaFacts.shared
 
@@ -190,7 +196,7 @@ struct LibraryCell: View {
         }
         .foregroundColor(isSelected ? .white : .primary)
         .padding(5)
-        .background(RoundedRectangle(cornerRadius: 6).fill(isSelected ? Color.accentColor : .clear))
+        .background(RoundedRectangle(cornerRadius: 6).fill(isSelected ? (isActive ? Color.accentColor : Color(white: 0.38)) : .clear))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(isUsed && !isSelected ? Color.accentColor : .clear, lineWidth: 2))
         .help(isUsed ? item.path + "\nUsed by the selected clip" : item.path)
         .task(id: item.path) { facts.want(item) }

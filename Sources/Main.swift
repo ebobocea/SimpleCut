@@ -89,7 +89,7 @@ struct SimpleCutApp: App {
                 }
                 Picker("Frames per Second", selection: Binding(
                     get: { model.project.fps },
-                    set: { rate in model.edit { $0.changeFrameRate(to: rate) } })) {
+                    set: { model.chooseFrameRate($0) })) {
                     ForEach(Project.frameRates, id: \.self) { Text("\($0)").tag($0) }
                 }
                 Divider()
@@ -158,17 +158,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !model.showsStart, let window = event.window, window === NSApp.mainWindow, window.attachedSheet == nil, NSApp.modalWindow == nil,
               !(window.firstResponder is NSText),
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
-        let step = event.modifierFlags.contains(.shift) ? 10 : 1
-        switch event.keyCode {
-        case 49: if !event.isARepeat { model.togglePlay() }
-        case 123: model.scrub(to: model.transport.playhead - step)
-        case 124: model.scrub(to: model.transport.playhead + step)
-        case 46: if !event.isARepeat { model.toggleMarker() }
-        case 115: model.movePlayhead(to: 0)
-        case 119: model.movePlayhead(to: model.project.total)
+        return press(event.keyCode, event.charactersIgnoringModifiers?.lowercased() ?? "", shift: event.modifierFlags.contains(.shift), isRepeat: event.isARepeat)
+    }
+
+    /// What a key does on its own. Letters go by what they type, so they work on every keyboard layout.
+    static func press(_ code: UInt16, _ letter: String, shift: Bool = false, isRepeat: Bool = false) -> Bool {
+        let model = AppModel.shared, step = shift ? 10 : 1
+        if !shift, ["i", "o", "e", "w"].contains(letter) {
+            // Start and end belong to the file in view; adding works as long as a file is selected.
+            guard letter == "i" || letter == "o" ? model.isInLibrary : !model.pickedFiles.isEmpty else { return false }
+            guard !isRepeat else { return true }
+            switch letter {
+            case "i": model.preview.markStart()
+            case "o": model.preview.markEnd()
+            default: model.addPicked(atPlayhead: letter == "w")
+            }
+            return true
+        }
+        switch code {
+        case 49: if !isRepeat { model.viewerPlay() }
+        case 53:
+            guard model.isInLibrary else { return false }
+            model.backToTimeline()
+        case 123: model.viewerStep(by: -step)
+        case 124: model.viewerStep(by: step)
+        case 46: if !isRepeat { model.toggleMarker() }
+        case 115: model.viewerStart()
+        case 119: model.viewerEnd()
         case 51, 117:
-            // Works wherever you last clicked, except in the library list, where a clip would be deleted by surprise.
-            guard !model.selected.isEmpty, !(window.firstResponder is NSTableView) else { return false }
+            // Not while the library is in use, where a clip on the timeline would be deleted by surprise.
+            guard !model.selected.isEmpty, !model.isInLibrary else { return false }
             model.deleteSelection()
         default: return false
         }

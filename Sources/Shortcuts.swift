@@ -16,13 +16,19 @@ struct ShortcutsMenu: Commands {
     var body: some Commands {
         CommandMenu("Shortcuts") {
             section("Play and move", [
-                Entry("Play or pause", "Space") { model.togglePlay() },
-                Entry("Back one frame", "←") { model.scrub(to: model.transport.playhead - 1) },
-                Entry("Forward one frame", "→") { model.scrub(to: model.transport.playhead + 1) },
-                Entry("Back ten frames", "⇧←") { model.scrub(to: model.transport.playhead - 10) },
-                Entry("Forward ten frames", "⇧→") { model.scrub(to: model.transport.playhead + 10) },
-                Entry("Go to start", "Home or fn←") { model.movePlayhead(to: 0) },
-                Entry("Go to end", "End or fn→") { model.movePlayhead(to: model.project.total) }])
+                Entry("Play or pause", "Space") { model.viewerPlay() },
+                Entry("Back one frame", "←") { model.viewerStep(by: -1) },
+                Entry("Forward one frame", "→") { model.viewerStep(by: 1) },
+                Entry("Back ten frames", "⇧←") { model.viewerStep(by: -10) },
+                Entry("Forward ten frames", "⇧→") { model.viewerStep(by: 10) },
+                Entry("Go to start", "Home or fn←") { model.viewerStart() },
+                Entry("Go to end", "End or fn→") { model.viewerEnd() }])
+            section("Library file in the viewer", [
+                Entry("Start using it here", "I") { model.preview.markStart() },
+                Entry("Stop using it here", "O") { model.preview.markEnd() },
+                Entry("Add to the end of the timeline", "E") { model.addPicked(atPlayhead: false) },
+                Entry("Insert at the timeline’s playhead", "W") { model.addPicked(atPlayhead: true) },
+                Entry("Back to the timeline", "esc") { model.backToTimeline() }])
             section("Edit", [
                 Entry("Cut at playhead", "⌘B") { model.cutAtPlayhead() },
                 Entry("Add dissolve", "⌘D") { model.addDissolve() },

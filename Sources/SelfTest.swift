@@ -36,6 +36,7 @@ enum SelfTest {
                 try saving(folder.appendingPathComponent("Support"))
                 choosingFormats()
                 library()
+                marking()
                 try await checkDetails(folder.appendingPathComponent("details"))
             }
             if wants("formats") { try await checkFormats(folder.appendingPathComponent("formats")) }
@@ -756,6 +757,53 @@ enum SelfTest {
         for _ in 0..<2 { project.insertMain(project.newClip(for: film), at: 0) }
         let twin = MediaItem(name: "a", path: "/a", kind: .video)      // the same file, entered separately
         check(project.uses(of: film) == 2 && project.uses(of: twin) == 2 && project.uses(of: song) == 0, "The Info tab counts how often a file is used")
+    }
+
+    private static func marking() {
+        var marks = Marks()
+        marks.setStart(2); marks.setEnd(5)
+        check(marks == Marks(start: 2, end: 5) && marks.length(of: 10) == 3 && marks.length(of: 4) == 2, "Start and end mark a part of a file")
+        var early = marks, late = marks
+        early.setEnd(1); late.setStart(6)
+        check(early == Marks(start: nil, end: 1) && late == Marks(start: 6, end: nil) && Marks().length(of: 10) == 10, "A mark on the wrong side replaces the other one")
+
+        let film = MediaItem(name: "a", path: "/a", kind: .video, duration: 10, fps: 25, hasAudio: true), other = MediaItem(name: "b", path: "/b", kind: .video, duration: 8, fps: 25),
+            song = MediaItem(name: "c", path: "/c", kind: .audio, duration: 4), photo = MediaItem(name: "d", path: "/d", kind: .picture)
+        var project = Project()
+        project.fps = 25
+        [film, other, song, photo].forEach { project.remember($0) }
+        let part = project.newClip(for: other, marks: marks), tail = project.newClip(for: other, marks: Marks(start: 7, end: 20)), whole = project.newClip(for: other, marks: nil)
+        check(part.sourceStart == 2 && part.length == 75 && tail.length == 25 && whole.length == 200 && whole.sourceStart == 0
+              && project.newClip(for: photo, marks: marks).length == 100,
+              "Only the marked part becomes a clip", "\(part.length) \(tail.length)")
+
+        // film 0–250 with one title over each half; the marked part goes in at 100.
+        project.insertMain(project.newClip(for: film), at: 0)
+        var left = project.newTitle(.centre), right = project.newTitle(.centre)
+        left.length = 20; right.length = 20
+        project.insertFree(left, near: 40, on: .titles); project.insertFree(right, near: 150, on: .titles)
+        var inserted = project
+        let end = inserted.insertMain([part], cuttingAt: 100)
+        inserted.tidy(); inserted.follow(from: project)
+        let clips = inserted.clips(on: .main)
+        check(end == 175 && clips.map(\.start) == [0, 100, 175] && clips.map(\.length) == [100, 75, 150] && clips[1].id == part.id && clips[2].sourceStart == 4,
+              "Inserting cuts the clip at the playhead", "\(end) \(clips.map(\.start)) \(clips.map(\.length))")
+        check(inserted.clip(left.id)?.start == 40 && inserted.clip(right.id)?.start == 225, "Titles stay with their part of the picture",
+              "\(inserted.clip(left.id)?.start ?? -1) \(inserted.clip(right.id)?.start ?? -1)")
+        var atEnd = project, atStart = project
+        check(atEnd.insertMain([part], cuttingAt: 400) == 325 && atEnd.main.last?.id == part.id && atStart.insertMain([part], cuttingAt: 0) == 75 && atStart.main.count == 2
+              && atStart.main[0].id == part.id, "At either end nothing is cut")
+        var joined = project
+        joined.insertMain(joined.newClip(for: other), at: 1)
+        joined.apply(.dissolve, to: joined.main[0].id, frames: 20)
+        let count = joined.main.count
+        _ = joined.insertMain([part], cuttingAt: 240)
+        check(joined.main.count == count + 1 && joined.main[1].id == part.id, "Inside a transition it goes to the join")
+
+        var music = project
+        check(music.freeAudioTrack(at: 0, length: 100) == .audio(0), "Sound goes on the first free track")
+        music.insertFree(music.newClip(for: song), near: 50, on: .audio(0))
+        check(music.freeAudioTrack(at: 100, length: 100) == .audio(1) && music.freeAudioTrack(at: 150, length: 100) == .audio(0), "Sound avoids a track that is taken")
     }
 
     private static func checkDetails(_ folder: URL) async throws {

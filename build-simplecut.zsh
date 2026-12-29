@@ -447,6 +447,9 @@ final class AppModel: ObservableObject {
     @Published var fitRequest = 0
 
     let transport = Transport()
+    let preview = FilePreview()
+    var keepsPreview = false      // while a library file is added without leaving the library
+    var hasChosenRate = false     // the frame rate was picked by hand for this project
     let player = AVPlayer()
     let recorder = VoiceRecorder()
     let scrubSound = ScrubSound()
@@ -510,7 +513,7 @@ final class AppModel: ObservableObject {
                 recoveryBlocked = FileManager.default.fileExists(atPath: storage.recoveryURL.path)
             }
         }
-        ThumbnailStore.shared.isBusy = { [weak self] in self?.transport.isPlaying == true || self?.exportProgress != nil }
+        ThumbnailStore.shared.isBusy = { [weak self] in self?.transport.isPlaying == true || self?.preview.isPlaying == true || self?.exportProgress != nil }
         if ThumbnailStore.shared.stoppedAfterCrash {
             problems.append("SimpleCut closed unexpectedly while making thumbnails, so they have been switched off. You can try them again with Timeline > Show Thumbnails.")
         }
@@ -560,6 +563,7 @@ final class AppModel: ObservableObject {
         copy.follow(from: project)
         guard copy != project else { seek(to: transport.playhead); return }
         showsStart = false
+        if !keepsPreview { backToTimeline() }
         history.record(project, key: key)
         replaceProject(with: copy, delay: key == nil ? 0 : 0.25)
     }
@@ -730,6 +734,7 @@ final class AppModel: ObservableObject {
     func toggleRecording() { recorder.isRecording ? finishRecording() : startRecording() }
 
     private func startRecording() {
+        backToTimeline()
         guard exportProgress == nil else { return }
         pause()
         Task {
@@ -890,6 +895,7 @@ final class AppModel: ObservableObject {
         library.removeAll { ids.contains($0.id) }
         librarySelection.subtract(ids)
         if let shown = infoItem, ids.contains(shown.id) { infoItem = usedItem }
+        if let shown = preview.item, ids.contains(shown.id) { backToTimeline() }
         saveLibrary()
     }
 
@@ -908,7 +914,7 @@ final class AppModel: ObservableObject {
                 found.id = item.id
                 if let i = library.firstIndex(where: { $0.id == item.id }) { library[i] = found; saveLibrary() }
                 history.updateMedia(found)
-                if infoItem?.id == found.id { infoItem = found }
+                if infoItem?.id == found.id { infoItem = found; watch(found) }
                 if project.mediaItem(item.id) != nil { edit { $0.remember(found) } }
             } catch { errorMessage = error.localizedDescription }
         }
@@ -925,7 +931,7 @@ final class AppModel: ObservableObject {
         guard !items.isEmpty else { return }
         var last: UUID?
         edit { project in
-            if project.isEmpty, let rate = items.first(where: { $0.kind == .video && $0.fps > 0 })?.fps {
+            if project.isEmpty, !hasChosenRate, let rate = items.first(where: { $0.kind == .video && $0.fps > 0 })?.fps {
                 // 50 and 60 fps files are edited at half rate, which old laptops play smoothly.
                 let wanted = rate > 35 ? rate / 2 : rate
                 project.changeFrameRate(to: Project.frameRates.min { abs(Double($0) - wanted) < abs(Double($1) - wanted) }!)
@@ -935,7 +941,7 @@ final class AppModel: ObservableObject {
             for item in items {
                 // A project saved with its files keeps using its own copies.
                 if project.mediaItem(item.id)?.isMissing != false { project.remember(item) }
-                let clip = project.newClip(for: item)
+                let clip = project.newClip(for: item, marks: preview.marks[item.path])
                 last = clip.id
                 if item.kind == .audio {
                     let target: TrackID = track?.isAudio == true ? track! : .audio(0)
@@ -1017,6 +1023,7 @@ final class AppModel: ObservableObject {
     func togglePlay() { transport.isPlaying ? pause() : play() }
 
     func play() {
+        backToTimeline()
         guard builtTotal > 0, let item = player.currentItem else { return }
         if transport.playhead >= builtTotal { transport.playhead = 0 }
         nextSeek = nil
@@ -1049,6 +1056,7 @@ final class AppModel: ObservableObject {
     }
 
     func movePlayhead(to frame: Int) {
+        if !keepsPreview { backToTimeline() }
         if recorder.isRecording { finishRecording() }
         if transport.isPlaying { transport.isPlaying = false; player.pause() }
         transport.playhead = min(max(0, frame), project.total)
@@ -1111,6 +1119,8 @@ final class AppModel: ObservableObject {
 
     private func show(_ new: Project, url: URL?, unsaved: Bool) {
         pause()
+        backToTimeline()
+        hasChosenRate = false
         project = new
         fileURL = url
         hasUnsavedChanges = unsaved
@@ -3442,6 +3452,328 @@ private final class Once: @unchecked Sendable {
     func run() { lock.withLock { let next = work; work = nil; return next }?() }
 }
 SIMPLECUT_END
+cat > "$WORK/src/FilePreview.swift" <<'SIMPLECUT_END'
+import AVFoundation
+import SwiftUI
+
+/// The part of a library file to use, in seconds from its beginning.
+struct Marks: Equatable {
+    var start: Double?
+    var end: Double?
+
+    /// Never leaves an empty part: a mark on the wrong side of the other one replaces it.
+    mutating func setStart(_ time: Double) { start = time; if let end, end <= time { self.end = nil } }
+    mutating func setEnd(_ time: Double) { end = time; if let start, start >= time { self.start = nil } }
+    func length(of duration: Double) -> Double { max(0, min(end ?? duration, duration) - (start ?? 0)) }
+}
+
+extension Project {
+    /// A new clip with only the marked part of the file.
+    func newClip(for item: MediaItem, marks: Marks?) -> Clip {
+        var clip = newClip(for: item)
+        guard let marks, item.kind != .picture else { return clip }
+        clip.sourceStart = min(max(0, marks.start ?? 0), max(0, item.duration - 1 / Double(fps)))
+        clip.length = max(1, Int((marks.length(of: item.duration) * Double(fps)).rounded()))
+        if let limit = available(for: clip) { clip.length = min(clip.length, limit) }
+        return clip
+    }
+
+    /// Puts clips on the main track exactly at a frame, cutting the clip that is there. Returns the frame after the last one.
+    /// Inside a transition, which cannot be cut, they go to the nearest join.
+    mutating func insertMain(_ new: [Clip], cuttingAt frame: Int) -> Int {
+        var index = mainIndex(near: frame)
+        if let under = clips(on: .main).first(where: { $0.start < frame && $0.end > frame }), let right = cut(under.id, at: frame) {
+            tidy()
+            index = main.firstIndex { $0.id == right } ?? index
+        } else if frame >= mainLength { index = main.count }
+        // Titles and sounds over the second half must move with it, so they are looked after before the cut is forgotten.
+        let split = self
+        for (i, clip) in new.enumerated() { insertMain(clip, at: index + i) }
+        tidy()
+        follow(from: split)
+        return new.last.flatMap { self.clip($0.id)?.end } ?? frame
+    }
+
+    /// The first audio track that is free for the whole length, or the first one.
+    func freeAudioTrack(at frame: Int, length: Int) -> TrackID {
+        audio.indices.map { TrackID.audio($0) }.first { track in
+            !clips(on: track).contains { $0.start < frame + length && $0.end > frame }
+        } ?? .audio(0)
+    }
+}
+
+/// Plays one library file by itself. The timeline has its own player, which this never touches.
+@MainActor
+final class FilePreview: ObservableObject {
+    @Published private(set) var item: MediaItem?
+    @Published private(set) var isReady = false       // a file can be seen
+    @Published private(set) var playhead = 0
+    @Published private(set) var isPlaying = false
+    /// By path, kept until SimpleCut quits.
+    @Published private(set) var marks: [String: Marks] = [:]
+    private(set) var fps = 25
+    private(set) var total = 1
+    let player = AVPlayer()
+
+    private var loading: Task<Void, Never>?
+    private var observer: Any?
+    private var isSeeking = false
+    private var nextSeek: Int?
+    private var hasStarted = false
+
+    var current: Marks { item.flatMap { marks[$0.path] } ?? Marks() }
+    private func frame(_ time: Double) -> Int { Int((time * Double(fps)).rounded()) }
+    var startFrame: Int { min(total - 1, frame(current.start ?? 0)) }
+    var endFrame: Int { current.end.map { min(total, max(1, frame($0))) } ?? total }
+
+    func show(_ new: MediaItem, shape: FrameShape, usualRate: Int) {
+        guard new.path != item?.path || !isReady else { return }
+        loading?.cancel()
+        stop()
+        item = new
+        fps = new.fps > 0 ? Project.frameRates.min { abs(Double($0) - new.fps) < abs(Double($1) - new.fps) }! : usualRate
+        // Built like a timeline with one clip, so that its colours are exactly those it will have in the film.
+        var project = Project()
+        project.fps = fps
+        project.shape = shape
+        project.remember(new)
+        let clip = project.newClip(for: new)
+        if new.kind == .audio { project.insertFree(clip, near: 0, on: .audio(0)) } else { project.insertMain(clip, at: 0) }
+        total = max(1, project.total)
+        playhead = startFrame
+        if observer == nil {
+            player.actionAtItemEnd = .pause
+            observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
+                MainActor.assumeIsolated { self?.moved(to: time) }
+            }
+        }
+        loading = Task {
+            guard let made = try? await Builder.build(project, size: shape.previewSize, highQuality: false), !Task.isCancelled else { return }
+            let next = AVPlayerItem(asset: made.composition)
+            next.videoComposition = made.videoComposition
+            next.audioMix = made.audioMix
+            isSeeking = false
+            nextSeek = nil
+            player.replaceCurrentItem(with: next)
+            isReady = true
+            if isPlaying { play() } else { seek(to: playhead) }
+        }
+    }
+
+    func close() {
+        guard item != nil else { return }
+        loading?.cancel()
+        stop()
+        item = nil
+        isReady = false
+        player.replaceCurrentItem(with: nil)
+    }
+
+    private func stop() { isPlaying = false; hasStarted = false; player.pause() }
+
+    func togglePlay() { isPlaying ? pause() : play() }
+
+    func play() {
+        guard let item, item.kind != .picture else { return }
+        // From the start of the marked part when at its end, or at the end of the file.
+        if playhead >= total - 1 || playhead == endFrame { playhead = startFrame }
+        isPlaying = true
+        hasStarted = false
+        guard isReady, let playing = player.currentItem else { return }
+        nextSeek = nil
+        player.seek(to: CMTime(value: CMTimeValue(playhead), timescale: CMTimeScale(fps)), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isPlaying, self.player.currentItem === playing else { return }
+                self.player.play()
+                self.hasStarted = true
+            }
+        }
+    }
+
+    func pause() {
+        guard isPlaying else { return }
+        stop()
+        seek(to: playhead)
+    }
+
+    private func moved(to time: CMTime) {
+        guard isPlaying, hasStarted else { return }
+        let before = playhead, now = Int((time.seconds * Double(fps) + 0.01).rounded(.down))
+        playhead = min(max(0, now), total)
+        // Stops at the end mark, unless playing was started beyond it.
+        if current.end != nil, before < endFrame, now >= endFrame { move(to: endFrame) }
+        else if player.rate == 0, player.timeControlStatus == .paused { stop(); playhead = min(playhead, total) }
+    }
+
+    /// Goes to a frame and stays there.
+    func move(to frame: Int) {
+        if isPlaying { stop() }
+        playhead = min(max(0, frame), total)
+        seek(to: playhead)
+    }
+
+    private func seek(to frame: Int) {
+        guard isReady, let playing = player.currentItem else { return }
+        let shown = min(max(0, frame), total - 1)
+        if isSeeking { nextSeek = shown; return }
+        isSeeking = true
+        let time = CMTime(value: CMTimeValue(shown * 2 + 1), timescale: CMTimeScale(fps * 2))
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.player.currentItem === playing else { return }
+                self.isSeeking = false
+                if let next = self.nextSeek { self.nextSeek = nil; self.seek(to: next) }
+            }
+        }
+    }
+
+    // MARK: Marks
+
+    func markStart() {
+        guard let item, item.kind != .picture else { return }
+        marks[item.path, default: Marks()].setStart(Double(min(playhead, total - 1)) / Double(fps))
+    }
+    /// The frame being shown is the last one used.
+    func markEnd() {
+        guard let item, item.kind != .picture else { return }
+        // Where playing stopped at the mark, the playhead already stands just after it.
+        let frame = playhead == endFrame && current.end != nil ? playhead : min(playhead + 1, total)
+        marks[item.path, default: Marks()].setEnd(Double(frame) / Double(fps))
+        if isPlaying { move(to: endFrame) }
+    }
+    func clearMarks() { if let item { marks[item.path] = nil } }
+}
+
+// MARK: - Library or timeline
+
+extension AppModel {
+    /// Whether the viewer shows a library file. The keys then belong to the library.
+    var isInLibrary: Bool { preview.item != nil }
+
+    func watch(_ item: MediaItem?) {
+        guard let item, !item.isMissing else { preview.close(); return }
+        pause()
+        preview.show(item, shape: project.shape, usualRate: project.fps)
+    }
+
+    func backToTimeline() { preview.close() }
+
+    func viewerPlay() { isInLibrary ? preview.togglePlay() : togglePlay() }
+    func viewerStep(by frames: Int) { isInLibrary ? preview.move(to: preview.playhead + frames) : scrub(to: transport.playhead + frames) }
+    func viewerStart() { isInLibrary ? preview.move(to: 0) : movePlayhead(to: 0) }
+    func viewerEnd() { isInLibrary ? preview.move(to: preview.total) : movePlayhead(to: project.total) }
+
+    /// The files selected in the library, in the order shown there.
+    var pickedFiles: [MediaItem] { shownLibrary.filter { librarySelection.contains($0.id) && !$0.isMissing } }
+
+    /// Adds the marked part of the selected files and stays in the library, ready for the next one.
+    func addPicked(atPlayhead: Bool) {
+        let items = pickedFiles
+        guard !items.isEmpty else { NSSound.beep(); return }
+        keepsPreview = true
+        defer { keepsPreview = false }
+        guard atPlayhead, !project.isEmpty else {
+            addToTimeline(items)
+            if let selection, let clip = project.clip(selection) { movePlayhead(to: clip.end) }
+            return
+        }
+        let playhead = transport.playhead
+        var last: UUID?, end = playhead
+        edit { project in
+            let pictures = items.filter { $0.kind != .audio }, sounds = items.filter { $0.kind == .audio }
+            for item in items where project.mediaItem(item.id)?.isMissing != false { project.remember(item) }
+            let clips = pictures.map { project.newClip(for: $0, marks: preview.marks[$0.path]) }
+            if !clips.isEmpty { end = project.insertMain(clips, cuttingAt: playhead); last = clips.last?.id }
+            var position = playhead
+            for item in sounds {
+                let clip = project.newClip(for: item, marks: preview.marks[item.path])
+                project.insertFree(clip, near: position, on: project.freeAudioTrack(at: position, length: clip.length))
+                position = project.clip(clip.id)?.end ?? position
+                if clips.isEmpty { end = position; last = clip.id }
+            }
+        }
+        selection = last
+        movePlayhead(to: end)
+    }
+
+    /// Chosen by hand, a frame rate is kept even if the first video has another.
+    func chooseFrameRate(_ rate: Int) {
+        hasChosenRate = true
+        edit { $0.changeFrameRate(to: rate) }
+    }
+}
+
+// MARK: - Views
+
+/// Lies over the viewer while it shows a library file.
+struct PreviewOverlay: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var preview: FilePreview
+
+    var body: some View {
+        if let item = preview.item {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                    Text("Library: " + item.name).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Button("Back to Timeline") { model.backToTimeline() }.controlSize(.small).help("Shows your film again (esc). Clicking the timeline does the same.").fixedSize()
+                }
+                .padding(.horizontal, 10).frame(height: 30).background(Color.accentColor.opacity(0.85))
+                if item.kind == .audio { Spacer(); Image(systemName: "music.note").font(.system(size: 64)).foregroundColor(.secondary) }
+                Spacer(minLength: 0)
+                VStack(spacing: 7) {
+                    if item.kind != .picture { PreviewScrubber(preview: preview).frame(height: 22) }
+                    HStack(spacing: 6) {
+                        if item.kind != .picture {
+                            button("Start", "I", "Use the file from here") { preview.markStart() }
+                            button("End", "O", "Use the file up to here") { preview.markEnd() }
+                            if preview.current != Marks() {
+                                Button { preview.clearMarks() } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
+                                    .help("Use the whole file again").accessibilityLabel("Clear start and end")
+                            }
+                            Text(String(format: "%.1f s", preview.current.length(of: item.duration))).monospacedDigit().foregroundColor(.white.opacity(0.8)).fixedSize()
+                        }
+                        Spacer(minLength: 0)
+                        button("Insert", "W", "Inserts it at the timeline’s playhead, cutting the clip there") { model.addPicked(atPlayhead: true) }
+                        button("Add to End", "E", "Adds it to the end of the timeline") { model.addPicked(atPlayhead: false) }
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8).background(Color.black.opacity(0.7))
+            }
+            .foregroundColor(.white)
+        }
+    }
+
+    private func button(_ name: String, _ key: String, _ help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { HStack(spacing: 4) { Text(name); Text(key).font(.caption.bold()).foregroundColor(.secondary) } }
+            .fixedSize().help("\(help) (\(key))").accessibilityLabel(name)
+    }
+}
+
+/// The length of the file, with the chosen part in blue.
+struct PreviewScrubber: View {
+    @ObservedObject var preview: FilePreview
+
+    var body: some View {
+        GeometryReader { space in
+            let width = space.size.width, scale = width / CGFloat(max(1, preview.total))
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.22)).frame(height: 12)
+                RoundedRectangle(cornerRadius: 4).fill(Color.accentColor)
+                    .frame(width: max(2, CGFloat(preview.endFrame - preview.startFrame) * scale), height: 12).offset(x: CGFloat(preview.startFrame) * scale)
+                Rectangle().fill(Color.red).frame(width: 2, height: 22).offset(x: min(width - 2, CGFloat(preview.playhead) * scale))
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { preview.move(to: Int(($0.location.x / max(1, scale)).rounded(.down))) })
+        }
+        .accessibilityElement().accessibilityLabel("Place in the file").accessibilityValue(timecode(preview.playhead, fps: preview.fps))
+        .accessibilityAdjustableAction { preview.move(to: preview.playhead + ($0 == .increment ? preview.fps : -preview.fps)) }
+    }
+}
+SIMPLECUT_END
 cat > "$WORK/src/Library.swift" <<'SIMPLECUT_END'
 import SwiftUI
 import UniformTypeIdentifiers
@@ -3483,12 +3815,15 @@ extension AppModel {
                                                   command: keys.contains(.command), shift: keys.contains(.shift))
         if !keys.contains(.shift) || libraryAnchor == nil { libraryAnchor = item.id }
         infoItem = librarySelection.contains(item.id) ? item : library.last { librarySelection.contains($0.id) }
+        NSApp.keyWindow?.makeFirstResponder(nil)      // or the keys would go to a box that was being typed in
+        watch(infoItem)
     }
 
     /// Files out of sight are not left selected, or Add to Timeline would add them by surprise.
     func filterLibrary(_ filter: LibraryFilter) {
         libraryFilter = filter
         librarySelection.formIntersection(shownLibrary.map(\.id))
+        if let shown = preview.item, !filter.shows(shown) { backToTimeline() }
     }
 
     /// The file behind the clip selected on the timeline.
@@ -3505,6 +3840,7 @@ extension Project {
 
 struct LibraryView: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var preview: FilePreview
 
     var body: some View {
         let shown = model.shownLibrary
@@ -3538,7 +3874,7 @@ struct LibraryView: View {
                     }
                     .padding(6)
                 }
-                .background(Color.black.opacity(0.001).onTapGesture { model.librarySelection = [] })
+                .background(Color.black.opacity(0.001).onTapGesture { model.librarySelection = []; model.backToTimeline() })
                 if shown.isEmpty {
                     Text(model.library.isEmpty ? "Drag video, music and pictures here,\nor click Import." : "No \(model.libraryFilter.label.lowercased()) in the library.")
                         .multilineTextAlignment(.center).foregroundColor(.secondary).allowsHitTesting(false)
@@ -3547,8 +3883,9 @@ struct LibraryView: View {
             .frame(maxHeight: .infinity)
             .onDrop(of: [.fileURL], isTargeted: nil, perform: dropped)
             Button(model.librarySelection.count > 1 ? "Add \(model.librarySelection.count) to Timeline" : "Add to Timeline") {
-                model.addToTimeline(model.library.filter { model.librarySelection.contains($0.id) })
+                model.addPicked(atPlayhead: false)
             }
+            .help("Adds the selected files, or the parts you marked, to the end of the timeline (E)")
             .disabled(model.librarySelection.isEmpty)
             .padding(8)
         }
@@ -3557,7 +3894,7 @@ struct LibraryView: View {
     // A List would not do: on macOS its rows cannot be both clicked and dragged.
     private func cell(_ item: MediaItem) -> some View {
         let used = model.usedItem
-        return LibraryCell(item: item, layout: model.libraryLayout, isMissing: item.isMissing, isSelected: model.librarySelection.contains(item.id),
+        return LibraryCell(item: item, layout: model.libraryLayout, isMissing: item.isMissing, isSelected: model.librarySelection.contains(item.id), isActive: preview.item != nil,
                            isUsed: used.map { $0.id == item.id || $0.path == item.path } ?? false)
             .contentShape(Rectangle())
             .onTapGesture { model.clickLibrary(item) }
@@ -3605,6 +3942,7 @@ struct LibraryCell: View {
     let layout: LibraryLayout
     let isMissing: Bool
     let isSelected: Bool
+    let isActive: Bool            // the keys belong to the library now
     let isUsed: Bool              // by the clip selected on the timeline
     @ObservedObject private var facts = MediaFacts.shared
 
@@ -3635,7 +3973,7 @@ struct LibraryCell: View {
         }
         .foregroundColor(isSelected ? .white : .primary)
         .padding(5)
-        .background(RoundedRectangle(cornerRadius: 6).fill(isSelected ? Color.accentColor : .clear))
+        .background(RoundedRectangle(cornerRadius: 6).fill(isSelected ? (isActive ? Color.accentColor : Color(white: 0.38)) : .clear))
         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(isUsed && !isSelected ? Color.accentColor : .clear, lineWidth: 2))
         .help(isUsed ? item.path + "\nUsed by the selected clip" : item.path)
         .task(id: item.path) { facts.want(item) }
@@ -3762,7 +4100,7 @@ struct SimpleCutApp: App {
                 }
                 Picker("Frames per Second", selection: Binding(
                     get: { model.project.fps },
-                    set: { rate in model.edit { $0.changeFrameRate(to: rate) } })) {
+                    set: { model.chooseFrameRate($0) })) {
                     ForEach(Project.frameRates, id: \.self) { Text("\($0)").tag($0) }
                 }
                 Divider()
@@ -3831,17 +4169,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !model.showsStart, let window = event.window, window === NSApp.mainWindow, window.attachedSheet == nil, NSApp.modalWindow == nil,
               !(window.firstResponder is NSText),
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
-        let step = event.modifierFlags.contains(.shift) ? 10 : 1
-        switch event.keyCode {
-        case 49: if !event.isARepeat { model.togglePlay() }
-        case 123: model.scrub(to: model.transport.playhead - step)
-        case 124: model.scrub(to: model.transport.playhead + step)
-        case 46: if !event.isARepeat { model.toggleMarker() }
-        case 115: model.movePlayhead(to: 0)
-        case 119: model.movePlayhead(to: model.project.total)
+        return press(event.keyCode, event.charactersIgnoringModifiers?.lowercased() ?? "", shift: event.modifierFlags.contains(.shift), isRepeat: event.isARepeat)
+    }
+
+    /// What a key does on its own. Letters go by what they type, so they work on every keyboard layout.
+    static func press(_ code: UInt16, _ letter: String, shift: Bool = false, isRepeat: Bool = false) -> Bool {
+        let model = AppModel.shared, step = shift ? 10 : 1
+        if !shift, ["i", "o", "e", "w"].contains(letter) {
+            // Start and end belong to the file in view; adding works as long as a file is selected.
+            guard letter == "i" || letter == "o" ? model.isInLibrary : !model.pickedFiles.isEmpty else { return false }
+            guard !isRepeat else { return true }
+            switch letter {
+            case "i": model.preview.markStart()
+            case "o": model.preview.markEnd()
+            default: model.addPicked(atPlayhead: letter == "w")
+            }
+            return true
+        }
+        switch code {
+        case 49: if !isRepeat { model.viewerPlay() }
+        case 53:
+            guard model.isInLibrary else { return false }
+            model.backToTimeline()
+        case 123: model.viewerStep(by: -step)
+        case 124: model.viewerStep(by: step)
+        case 46: if !isRepeat { model.toggleMarker() }
+        case 115: model.viewerStart()
+        case 119: model.viewerEnd()
         case 51, 117:
-            // Works wherever you last clicked, except in the library list, where a clip would be deleted by surprise.
-            guard !model.selected.isEmpty, !(window.firstResponder is NSTableView) else { return false }
+            // Not while the library is in use, where a clip on the timeline would be deleted by surprise.
+            guard !model.selected.isEmpty, !model.isInLibrary else { return false }
             model.deleteSelection()
         default: return false
         }
@@ -4015,6 +4372,7 @@ extension AppModel {
         librarySelection = [item.id]
         libraryAnchor = item.id
         infoItem = item
+        watch(item)
         panelTab = .info
         showsEffects = true
     }
@@ -5847,6 +6205,7 @@ enum SelfTest {
                 try saving(folder.appendingPathComponent("Support"))
                 choosingFormats()
                 library()
+                marking()
                 try await checkDetails(folder.appendingPathComponent("details"))
             }
             if wants("formats") { try await checkFormats(folder.appendingPathComponent("formats")) }
@@ -6567,6 +6926,53 @@ enum SelfTest {
         for _ in 0..<2 { project.insertMain(project.newClip(for: film), at: 0) }
         let twin = MediaItem(name: "a", path: "/a", kind: .video)      // the same file, entered separately
         check(project.uses(of: film) == 2 && project.uses(of: twin) == 2 && project.uses(of: song) == 0, "The Info tab counts how often a file is used")
+    }
+
+    private static func marking() {
+        var marks = Marks()
+        marks.setStart(2); marks.setEnd(5)
+        check(marks == Marks(start: 2, end: 5) && marks.length(of: 10) == 3 && marks.length(of: 4) == 2, "Start and end mark a part of a file")
+        var early = marks, late = marks
+        early.setEnd(1); late.setStart(6)
+        check(early == Marks(start: nil, end: 1) && late == Marks(start: 6, end: nil) && Marks().length(of: 10) == 10, "A mark on the wrong side replaces the other one")
+
+        let film = MediaItem(name: "a", path: "/a", kind: .video, duration: 10, fps: 25, hasAudio: true), other = MediaItem(name: "b", path: "/b", kind: .video, duration: 8, fps: 25),
+            song = MediaItem(name: "c", path: "/c", kind: .audio, duration: 4), photo = MediaItem(name: "d", path: "/d", kind: .picture)
+        var project = Project()
+        project.fps = 25
+        [film, other, song, photo].forEach { project.remember($0) }
+        let part = project.newClip(for: other, marks: marks), tail = project.newClip(for: other, marks: Marks(start: 7, end: 20)), whole = project.newClip(for: other, marks: nil)
+        check(part.sourceStart == 2 && part.length == 75 && tail.length == 25 && whole.length == 200 && whole.sourceStart == 0
+              && project.newClip(for: photo, marks: marks).length == 100,
+              "Only the marked part becomes a clip", "\(part.length) \(tail.length)")
+
+        // film 0–250 with one title over each half; the marked part goes in at 100.
+        project.insertMain(project.newClip(for: film), at: 0)
+        var left = project.newTitle(.centre), right = project.newTitle(.centre)
+        left.length = 20; right.length = 20
+        project.insertFree(left, near: 40, on: .titles); project.insertFree(right, near: 150, on: .titles)
+        var inserted = project
+        let end = inserted.insertMain([part], cuttingAt: 100)
+        inserted.tidy(); inserted.follow(from: project)
+        let clips = inserted.clips(on: .main)
+        check(end == 175 && clips.map(\.start) == [0, 100, 175] && clips.map(\.length) == [100, 75, 150] && clips[1].id == part.id && clips[2].sourceStart == 4,
+              "Inserting cuts the clip at the playhead", "\(end) \(clips.map(\.start)) \(clips.map(\.length))")
+        check(inserted.clip(left.id)?.start == 40 && inserted.clip(right.id)?.start == 225, "Titles stay with their part of the picture",
+              "\(inserted.clip(left.id)?.start ?? -1) \(inserted.clip(right.id)?.start ?? -1)")
+        var atEnd = project, atStart = project
+        check(atEnd.insertMain([part], cuttingAt: 400) == 325 && atEnd.main.last?.id == part.id && atStart.insertMain([part], cuttingAt: 0) == 75 && atStart.main.count == 2
+              && atStart.main[0].id == part.id, "At either end nothing is cut")
+        var joined = project
+        joined.insertMain(joined.newClip(for: other), at: 1)
+        joined.apply(.dissolve, to: joined.main[0].id, frames: 20)
+        let count = joined.main.count
+        _ = joined.insertMain([part], cuttingAt: 240)
+        check(joined.main.count == count + 1 && joined.main[1].id == part.id, "Inside a transition it goes to the join")
+
+        var music = project
+        check(music.freeAudioTrack(at: 0, length: 100) == .audio(0), "Sound goes on the first free track")
+        music.insertFree(music.newClip(for: song), near: 50, on: .audio(0))
+        check(music.freeAudioTrack(at: 100, length: 100) == .audio(1) && music.freeAudioTrack(at: 150, length: 100) == .audio(0), "Sound avoids a track that is taken")
     }
 
     private static func checkDetails(_ folder: URL) async throws {
@@ -7475,13 +7881,19 @@ struct ShortcutsMenu: Commands {
     var body: some Commands {
         CommandMenu("Shortcuts") {
             section("Play and move", [
-                Entry("Play or pause", "Space") { model.togglePlay() },
-                Entry("Back one frame", "←") { model.scrub(to: model.transport.playhead - 1) },
-                Entry("Forward one frame", "→") { model.scrub(to: model.transport.playhead + 1) },
-                Entry("Back ten frames", "⇧←") { model.scrub(to: model.transport.playhead - 10) },
-                Entry("Forward ten frames", "⇧→") { model.scrub(to: model.transport.playhead + 10) },
-                Entry("Go to start", "Home or fn←") { model.movePlayhead(to: 0) },
-                Entry("Go to end", "End or fn→") { model.movePlayhead(to: model.project.total) }])
+                Entry("Play or pause", "Space") { model.viewerPlay() },
+                Entry("Back one frame", "←") { model.viewerStep(by: -1) },
+                Entry("Forward one frame", "→") { model.viewerStep(by: 1) },
+                Entry("Back ten frames", "⇧←") { model.viewerStep(by: -10) },
+                Entry("Forward ten frames", "⇧→") { model.viewerStep(by: 10) },
+                Entry("Go to start", "Home or fn←") { model.viewerStart() },
+                Entry("Go to end", "End or fn→") { model.viewerEnd() }])
+            section("Library file in the viewer", [
+                Entry("Start using it here", "I") { model.preview.markStart() },
+                Entry("Stop using it here", "O") { model.preview.markEnd() },
+                Entry("Add to the end of the timeline", "E") { model.addPicked(atPlayhead: false) },
+                Entry("Insert at the timeline’s playhead", "W") { model.addPicked(atPlayhead: true) },
+                Entry("Back to the timeline", "esc") { model.backToTimeline() }])
             section("Edit", [
                 Entry("Cut at playhead", "⌘B") { model.cutAtPlayhead() },
                 Entry("Add dissolve", "⌘D") { model.addDissolve() },
@@ -8999,6 +9411,7 @@ final class TimelineNSView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        model.backToTimeline()
         let point = convert(event.locationInWindow, from: nil)
         guard point.x >= labelWidth else {
             if let track = rowEdge(point), let row = rows.first(where: { $0.id == track }) {
@@ -9196,6 +9609,7 @@ final class TimelineNSView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        model.backToTimeline()
         let point = convert(event.locationInWindow, from: nil)
         if point.y <= rulerHeight, point.x >= labelWidth { return rulerMenu(point) }
         guard let found = hit(point) else { return nil }
@@ -9607,6 +10021,7 @@ extension AppModel {
     }
 
     func cutSelection() {
+        guard !isInLibrary else { NSSound.beep(); return }      // the clip meant is not the one in view
         copySelection()
         if !selected.isEmpty { deleteSelection() }
     }
@@ -9935,6 +10350,7 @@ final class ViewerOverlay: NSView {
 SIMPLECUT_END
 cat > "$WORK/src/Views.swift" <<'SIMPLECUT_END'
 import AVFoundation
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -9942,6 +10358,8 @@ struct PlayerArea: NSViewRepresentable {
     let model: AppModel
     final class PlayerNSView: NSView {
         let playerLayer = AVPlayerLayer()
+        let fileLayer = AVPlayerLayer()       // a library file, over everything else
+        var watching: AnyCancellable?
         var overlay: ViewerOverlay? { didSet { if let overlay { addSubview(overlay) } } }
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -9950,6 +10368,10 @@ struct PlayerArea: NSViewRepresentable {
             layer?.contentsGravity = .resizeAspect
             playerLayer.videoGravity = .resizeAspect
             layer?.addSublayer(playerLayer)
+            fileLayer.videoGravity = .resizeAspect
+            fileLayer.backgroundColor = NSColor(white: 0.17, alpha: 1).cgColor
+            fileLayer.isHidden = true
+            layer?.addSublayer(fileLayer)
         }
         required init?(coder: NSCoder) { fatalError("not used") }
         override func layout() {
@@ -9957,6 +10379,7 @@ struct PlayerArea: NSViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             playerLayer.frame = bounds
+            fileLayer.frame = bounds
             overlay?.frame = bounds
             CATransaction.commit()
         }
@@ -9965,6 +10388,14 @@ struct PlayerArea: NSViewRepresentable {
         let view = PlayerNSView()
         view.playerLayer.player = model.player
         view.overlay = ViewerOverlay(model: model)
+        view.fileLayer.player = model.preview.player
+        view.watching = model.preview.$isReady.removeDuplicates().sink { [weak view] shows in
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            view?.fileLayer.isHidden = !shows
+            CATransaction.commit()
+            view?.overlay?.isHidden = shows      // its boxes belong to the timeline
+        }
         // Sits behind the player and shows through while a new version of the timeline is loading.
         model.showStill = { [weak view] image in
             CATransaction.begin()
@@ -9984,7 +10415,7 @@ struct MainView: View {
         Group {
             if model.showsStart { StartView(model: model) } else {
                 HSplitView {
-                    editor.frame(minWidth: 940)
+                    editor.frame(minWidth: 940).layoutPriority(1)      // spare room goes to the picture and the timeline
                     if model.showsEffects { EffectsPanel(model: model).frame(minWidth: 312, idealWidth: 312, maxWidth: 380) }
                 }
             }
@@ -10012,11 +10443,13 @@ struct MainView: View {
     private var editor: some View {
         VSplitView {
             HSplitView {
-                LibraryView(model: model).frame(minWidth: 220, idealWidth: 280, maxWidth: 420)
+                LibraryView(model: model, preview: model.preview).frame(minWidth: 272, idealWidth: 290, maxWidth: 420)
                 VStack(spacing: 0) {
-                    PlayerArea(model: model).frame(minWidth: 400, minHeight: 240)
-                    TransportBar(model: model, transport: model.transport, recorder: model.recorder)
+                    PlayerArea(model: model).frame(minWidth: 620, minHeight: 240)
+                        .overlay(PreviewOverlay(model: model, preview: model.preview))
+                    TransportBar(model: model, transport: model.transport, recorder: model.recorder, preview: model.preview)
                 }
+                .layoutPriority(1)
             }
             .frame(minHeight: 300)
             VStack(spacing: 0) {
@@ -10035,34 +10468,50 @@ struct TransportBar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var transport: Transport
     @ObservedObject var recorder: VoiceRecorder
+    @ObservedObject var preview: FilePreview
 
     var body: some View {
-        HStack(spacing: 14) {
-            Text(timecode(transport.playhead, fps: model.project.fps)).monospacedDigit()
-                .frame(width: 80, alignment: .leading)
+        // In a narrow window the Record button keeps only its picture.
+        ViewThatFits(in: .horizontal) { bar(isWide: true); bar(isWide: false) }.frame(height: 38)
+    }
+
+    private func bar(isWide: Bool) -> some View {
+        let file = preview.item != nil, isPlaying = file ? preview.isPlaying : transport.isPlaying
+        return HStack(spacing: 10) {
+            Text(file ? timecode(preview.playhead, fps: preview.fps) : timecode(transport.playhead, fps: model.project.fps)).monospacedDigit()
+                .foregroundColor(file ? .accentColor : .primary).frame(width: 68, alignment: .leading)
             Picker("Video shape", selection: Binding(
                 get: { model.project.shape }, set: { shape in model.edit { $0.shape = shape } })) {
                 ForEach(FrameShape.allCases, id: \.self) { Text($0.label).tag($0) }
             }
-            .labelsHidden().frame(width: 140).help("The shape of the finished video")
-            Spacer()
-            button("backward.end.fill", "Go to start") { model.movePlayhead(to: 0) }
-            button("backward.frame.fill", "Back one frame (←)") { model.scrub(to: transport.playhead - 1) }
-            button(transport.isPlaying ? "pause.fill" : "play.fill", "Play or pause (Space)") { model.togglePlay() }
-                .font(.title2)
-            button("forward.frame.fill", "Forward one frame (→)") { model.scrub(to: transport.playhead + 1) }
-            button("forward.end.fill", "Go to end") { model.movePlayhead(to: model.project.total) }
-            Spacer()
-            Button { model.toggleRecording() } label: {
-                Label(recorder.isRecording ? "Stop" : "Record", systemImage: recorder.isRecording ? "stop.circle.fill" : "mic.fill")
-                    .labelStyle(.titleAndIcon).foregroundColor(recorder.isRecording ? .red : .primary)
+            .labelsHidden().frame(width: 132).help("The shape of the finished video")
+            Picker("Frames per second", selection: Binding(get: { model.project.fps }, set: { model.chooseFrameRate($0) })) {
+                ForEach(Project.frameRates, id: \.self) { Text("\($0) fps").tag($0) }
             }
-            .fixedSize()
+            .labelsHidden().frame(width: 78)
+            .help("Frames per second of the finished video. Unless you choose, the first video you add decides. 60 needs a faster Mac.")
+            Spacer(minLength: 0)
+            HStack(spacing: isWide ? 12 : 6) {
+                button("backward.end.fill", "Go to start") { model.viewerStart() }
+                button("backward.frame.fill", "Back one frame (←)") { model.viewerStep(by: -1) }
+                button(isPlaying ? "pause.fill" : "play.fill", "Play or pause (Space)") { model.viewerPlay() }.font(.title2)
+                button("forward.frame.fill", "Forward one frame (→)") { model.viewerStep(by: 1) }
+                button("forward.end.fill", "Go to end") { model.viewerEnd() }
+            }
+            Spacer(minLength: 0)
+            Button { model.toggleRecording() } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: recorder.isRecording ? "stop.circle.fill" : "mic.fill")
+                    if isWide { Text(recorder.isRecording ? "Stop" : "Record") }
+                }
+                .foregroundColor(recorder.isRecording ? .red : .primary)
+            }
+            .fixedSize().accessibilityLabel(recorder.isRecording ? "Stop" : "Record")
             .help(recorder.isRecording ? "Stop recording (Space)" : "Record a voice-over from the playhead. The video plays silently while you speak.")
-            Text(timecode(model.project.total, fps: model.project.fps)).monospacedDigit()
-                .foregroundColor(.secondary).frame(width: 80, alignment: .trailing)
+            Text(file ? timecode(preview.total, fps: preview.fps) : timecode(model.project.total, fps: model.project.fps)).monospacedDigit()
+                .foregroundColor(.secondary).frame(width: 68, alignment: .trailing)
         }
-        .padding(.horizontal, 12).frame(height: 38)
+        .padding(.horizontal, 12)
     }
 
     private func button(_ icon: String, _ help: String, action: @escaping () -> Void) -> some View {
@@ -10908,8 +11357,8 @@ cat > "$NEW/Contents/Info.plist" <<'SIMPLECUT_END'
   <key>CFBundleExecutable</key><string>SimpleCut</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.3</string>
-  <key>CFBundleVersion</key><string>20</string>
+  <key>CFBundleShortVersionString</key><string>1.4</string>
+  <key>CFBundleVersion</key><string>21</string>
   <key>CFBundleDevelopmentRegion</key><string>en-GB</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>

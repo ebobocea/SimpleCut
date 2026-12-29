@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -6,6 +7,8 @@ struct PlayerArea: NSViewRepresentable {
     let model: AppModel
     final class PlayerNSView: NSView {
         let playerLayer = AVPlayerLayer()
+        let fileLayer = AVPlayerLayer()       // a library file, over everything else
+        var watching: AnyCancellable?
         var overlay: ViewerOverlay? { didSet { if let overlay { addSubview(overlay) } } }
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -14,6 +17,10 @@ struct PlayerArea: NSViewRepresentable {
             layer?.contentsGravity = .resizeAspect
             playerLayer.videoGravity = .resizeAspect
             layer?.addSublayer(playerLayer)
+            fileLayer.videoGravity = .resizeAspect
+            fileLayer.backgroundColor = NSColor(white: 0.17, alpha: 1).cgColor
+            fileLayer.isHidden = true
+            layer?.addSublayer(fileLayer)
         }
         required init?(coder: NSCoder) { fatalError("not used") }
         override func layout() {
@@ -21,6 +28,7 @@ struct PlayerArea: NSViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             playerLayer.frame = bounds
+            fileLayer.frame = bounds
             overlay?.frame = bounds
             CATransaction.commit()
         }
@@ -29,6 +37,14 @@ struct PlayerArea: NSViewRepresentable {
         let view = PlayerNSView()
         view.playerLayer.player = model.player
         view.overlay = ViewerOverlay(model: model)
+        view.fileLayer.player = model.preview.player
+        view.watching = model.preview.$isReady.removeDuplicates().sink { [weak view] shows in
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            view?.fileLayer.isHidden = !shows
+            CATransaction.commit()
+            view?.overlay?.isHidden = shows      // its boxes belong to the timeline
+        }
         // Sits behind the player and shows through while a new version of the timeline is loading.
         model.showStill = { [weak view] image in
             CATransaction.begin()
@@ -48,7 +64,7 @@ struct MainView: View {
         Group {
             if model.showsStart { StartView(model: model) } else {
                 HSplitView {
-                    editor.frame(minWidth: 940)
+                    editor.frame(minWidth: 940).layoutPriority(1)      // spare room goes to the picture and the timeline
                     if model.showsEffects { EffectsPanel(model: model).frame(minWidth: 312, idealWidth: 312, maxWidth: 380) }
                 }
             }
@@ -76,11 +92,13 @@ struct MainView: View {
     private var editor: some View {
         VSplitView {
             HSplitView {
-                LibraryView(model: model).frame(minWidth: 220, idealWidth: 280, maxWidth: 420)
+                LibraryView(model: model, preview: model.preview).frame(minWidth: 272, idealWidth: 290, maxWidth: 420)
                 VStack(spacing: 0) {
-                    PlayerArea(model: model).frame(minWidth: 400, minHeight: 240)
-                    TransportBar(model: model, transport: model.transport, recorder: model.recorder)
+                    PlayerArea(model: model).frame(minWidth: 620, minHeight: 240)
+                        .overlay(PreviewOverlay(model: model, preview: model.preview))
+                    TransportBar(model: model, transport: model.transport, recorder: model.recorder, preview: model.preview)
                 }
+                .layoutPriority(1)
             }
             .frame(minHeight: 300)
             VStack(spacing: 0) {
@@ -99,34 +117,50 @@ struct TransportBar: View {
     @ObservedObject var model: AppModel
     @ObservedObject var transport: Transport
     @ObservedObject var recorder: VoiceRecorder
+    @ObservedObject var preview: FilePreview
 
     var body: some View {
-        HStack(spacing: 14) {
-            Text(timecode(transport.playhead, fps: model.project.fps)).monospacedDigit()
-                .frame(width: 80, alignment: .leading)
+        // In a narrow window the Record button keeps only its picture.
+        ViewThatFits(in: .horizontal) { bar(isWide: true); bar(isWide: false) }.frame(height: 38)
+    }
+
+    private func bar(isWide: Bool) -> some View {
+        let file = preview.item != nil, isPlaying = file ? preview.isPlaying : transport.isPlaying
+        return HStack(spacing: 10) {
+            Text(file ? timecode(preview.playhead, fps: preview.fps) : timecode(transport.playhead, fps: model.project.fps)).monospacedDigit()
+                .foregroundColor(file ? .accentColor : .primary).frame(width: 68, alignment: .leading)
             Picker("Video shape", selection: Binding(
                 get: { model.project.shape }, set: { shape in model.edit { $0.shape = shape } })) {
                 ForEach(FrameShape.allCases, id: \.self) { Text($0.label).tag($0) }
             }
-            .labelsHidden().frame(width: 140).help("The shape of the finished video")
-            Spacer()
-            button("backward.end.fill", "Go to start") { model.movePlayhead(to: 0) }
-            button("backward.frame.fill", "Back one frame (←)") { model.scrub(to: transport.playhead - 1) }
-            button(transport.isPlaying ? "pause.fill" : "play.fill", "Play or pause (Space)") { model.togglePlay() }
-                .font(.title2)
-            button("forward.frame.fill", "Forward one frame (→)") { model.scrub(to: transport.playhead + 1) }
-            button("forward.end.fill", "Go to end") { model.movePlayhead(to: model.project.total) }
-            Spacer()
-            Button { model.toggleRecording() } label: {
-                Label(recorder.isRecording ? "Stop" : "Record", systemImage: recorder.isRecording ? "stop.circle.fill" : "mic.fill")
-                    .labelStyle(.titleAndIcon).foregroundColor(recorder.isRecording ? .red : .primary)
+            .labelsHidden().frame(width: 132).help("The shape of the finished video")
+            Picker("Frames per second", selection: Binding(get: { model.project.fps }, set: { model.chooseFrameRate($0) })) {
+                ForEach(Project.frameRates, id: \.self) { Text("\($0) fps").tag($0) }
             }
-            .fixedSize()
+            .labelsHidden().frame(width: 78)
+            .help("Frames per second of the finished video. Unless you choose, the first video you add decides. 60 needs a faster Mac.")
+            Spacer(minLength: 0)
+            HStack(spacing: isWide ? 12 : 6) {
+                button("backward.end.fill", "Go to start") { model.viewerStart() }
+                button("backward.frame.fill", "Back one frame (←)") { model.viewerStep(by: -1) }
+                button(isPlaying ? "pause.fill" : "play.fill", "Play or pause (Space)") { model.viewerPlay() }.font(.title2)
+                button("forward.frame.fill", "Forward one frame (→)") { model.viewerStep(by: 1) }
+                button("forward.end.fill", "Go to end") { model.viewerEnd() }
+            }
+            Spacer(minLength: 0)
+            Button { model.toggleRecording() } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: recorder.isRecording ? "stop.circle.fill" : "mic.fill")
+                    if isWide { Text(recorder.isRecording ? "Stop" : "Record") }
+                }
+                .foregroundColor(recorder.isRecording ? .red : .primary)
+            }
+            .fixedSize().accessibilityLabel(recorder.isRecording ? "Stop" : "Record")
             .help(recorder.isRecording ? "Stop recording (Space)" : "Record a voice-over from the playhead. The video plays silently while you speak.")
-            Text(timecode(model.project.total, fps: model.project.fps)).monospacedDigit()
-                .foregroundColor(.secondary).frame(width: 80, alignment: .trailing)
+            Text(file ? timecode(preview.total, fps: preview.fps) : timecode(model.project.total, fps: model.project.fps)).monospacedDigit()
+                .foregroundColor(.secondary).frame(width: 68, alignment: .trailing)
         }
-        .padding(.horizontal, 12).frame(height: 38)
+        .padding(.horizontal, 12)
     }
 
     private func button(_ icon: String, _ help: String, action: @escaping () -> Void) -> some View {

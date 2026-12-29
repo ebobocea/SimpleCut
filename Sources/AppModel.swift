@@ -85,6 +85,9 @@ final class AppModel: ObservableObject {
     @Published var fitRequest = 0
 
     let transport = Transport()
+    let preview = FilePreview()
+    var keepsPreview = false      // while a library file is added without leaving the library
+    var hasChosenRate = false     // the frame rate was picked by hand for this project
     let player = AVPlayer()
     let recorder = VoiceRecorder()
     let scrubSound = ScrubSound()
@@ -148,7 +151,7 @@ final class AppModel: ObservableObject {
                 recoveryBlocked = FileManager.default.fileExists(atPath: storage.recoveryURL.path)
             }
         }
-        ThumbnailStore.shared.isBusy = { [weak self] in self?.transport.isPlaying == true || self?.exportProgress != nil }
+        ThumbnailStore.shared.isBusy = { [weak self] in self?.transport.isPlaying == true || self?.preview.isPlaying == true || self?.exportProgress != nil }
         if ThumbnailStore.shared.stoppedAfterCrash {
             problems.append("SimpleCut closed unexpectedly while making thumbnails, so they have been switched off. You can try them again with Timeline > Show Thumbnails.")
         }
@@ -198,6 +201,7 @@ final class AppModel: ObservableObject {
         copy.follow(from: project)
         guard copy != project else { seek(to: transport.playhead); return }
         showsStart = false
+        if !keepsPreview { backToTimeline() }
         history.record(project, key: key)
         replaceProject(with: copy, delay: key == nil ? 0 : 0.25)
     }
@@ -368,6 +372,7 @@ final class AppModel: ObservableObject {
     func toggleRecording() { recorder.isRecording ? finishRecording() : startRecording() }
 
     private func startRecording() {
+        backToTimeline()
         guard exportProgress == nil else { return }
         pause()
         Task {
@@ -528,6 +533,7 @@ final class AppModel: ObservableObject {
         library.removeAll { ids.contains($0.id) }
         librarySelection.subtract(ids)
         if let shown = infoItem, ids.contains(shown.id) { infoItem = usedItem }
+        if let shown = preview.item, ids.contains(shown.id) { backToTimeline() }
         saveLibrary()
     }
 
@@ -546,7 +552,7 @@ final class AppModel: ObservableObject {
                 found.id = item.id
                 if let i = library.firstIndex(where: { $0.id == item.id }) { library[i] = found; saveLibrary() }
                 history.updateMedia(found)
-                if infoItem?.id == found.id { infoItem = found }
+                if infoItem?.id == found.id { infoItem = found; watch(found) }
                 if project.mediaItem(item.id) != nil { edit { $0.remember(found) } }
             } catch { errorMessage = error.localizedDescription }
         }
@@ -563,7 +569,7 @@ final class AppModel: ObservableObject {
         guard !items.isEmpty else { return }
         var last: UUID?
         edit { project in
-            if project.isEmpty, let rate = items.first(where: { $0.kind == .video && $0.fps > 0 })?.fps {
+            if project.isEmpty, !hasChosenRate, let rate = items.first(where: { $0.kind == .video && $0.fps > 0 })?.fps {
                 // 50 and 60 fps files are edited at half rate, which old laptops play smoothly.
                 let wanted = rate > 35 ? rate / 2 : rate
                 project.changeFrameRate(to: Project.frameRates.min { abs(Double($0) - wanted) < abs(Double($1) - wanted) }!)
@@ -573,7 +579,7 @@ final class AppModel: ObservableObject {
             for item in items {
                 // A project saved with its files keeps using its own copies.
                 if project.mediaItem(item.id)?.isMissing != false { project.remember(item) }
-                let clip = project.newClip(for: item)
+                let clip = project.newClip(for: item, marks: preview.marks[item.path])
                 last = clip.id
                 if item.kind == .audio {
                     let target: TrackID = track?.isAudio == true ? track! : .audio(0)
@@ -655,6 +661,7 @@ final class AppModel: ObservableObject {
     func togglePlay() { transport.isPlaying ? pause() : play() }
 
     func play() {
+        backToTimeline()
         guard builtTotal > 0, let item = player.currentItem else { return }
         if transport.playhead >= builtTotal { transport.playhead = 0 }
         nextSeek = nil
@@ -687,6 +694,7 @@ final class AppModel: ObservableObject {
     }
 
     func movePlayhead(to frame: Int) {
+        if !keepsPreview { backToTimeline() }
         if recorder.isRecording { finishRecording() }
         if transport.isPlaying { transport.isPlaying = false; player.pause() }
         transport.playhead = min(max(0, frame), project.total)
@@ -749,6 +757,8 @@ final class AppModel: ObservableObject {
 
     private func show(_ new: Project, url: URL?, unsaved: Bool) {
         pause()
+        backToTimeline()
+        hasChosenRate = false
         project = new
         fileURL = url
         hasUnsavedChanges = unsaved
